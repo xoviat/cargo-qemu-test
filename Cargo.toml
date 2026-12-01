@@ -31,6 +31,12 @@ ureq = { version = "3.5", default-features = false, features = ["rustls", "rustl
 # `write` is only used by the synthetic-ELF defmt tests.
 object = { version = "0.41", features = ["write"] }
 
+[target.'cfg(windows)'.dependencies]
+# AF_UNIX lookalike over winsock for the QEMU monitor socket: std's own
+# `UnixStream` is still an unstable feature on Windows. Same crate the
+# pig-bg-tasks link transport uses.
+uds_windows = "1.2.1"
+
 [workspace]
 # qemu-test + qemu-test-macros ship with cargo-qtest and are built/tested by the
 # root `cargo test`. The example firmware crates stay standalone (they have their
