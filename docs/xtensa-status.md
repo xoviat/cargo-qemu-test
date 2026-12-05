@@ -15,6 +15,10 @@ suite.rs (#[qemu_test::tests])
        -> linker fixup (compiler.rs): -Tlink.x + generated memory.x
           (vectors_seg/ROTEXT/RWDATA/... + _stack_start_cpu0; addresses from
           espressif/qemu hw/xtensa/esp32.c; skipped when esp-hal is present)
+       -> QEMU selection (download.rs + probe.rs): machine check, then a
+          semihosting probe -- a generated no_std Rust program runs `break 1,14`
+          under the candidate binary and exits with code 42; a QEMU without the
+          patch never exits with it and is not used
        -> QEMU (espressif fork + docs/patches/0001): `break 1,14` trap
           (word 0x00401E, op in a2, param in a3) routed into the shared
           ARM-compatible semihosting core: SYS_GET_CMDLINE serves the

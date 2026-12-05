@@ -107,6 +107,15 @@ $ bash download-qemu.sh --verbose
 
 A cached copy is reused on later runs; it is only re-downloaded when it fails the machine check (add `--force` to the standalone script to always re-download).
 
+### Automatic semihosting detection
+
+Before any esp QEMU is used — found on PATH, in the cache, or passed via `--qemu` — cargo-qtest verifies that it implements the OpenOCD-style semihosting trap (`break 1, 14`). It does this by generating a tiny `#![no_std]` Rust probe program in the cache directory (`xtensa-lx-rt` + `semihosting` from crates.io, built with the same Espressif toolchain your tests already require — no C compiler involved) and running it once under the candidate binary. The probe exits through the trap with `SYS_EXIT_EXTENDED`; only a patched QEMU reports the probe's exit code, so:
+
+* a stock Espressif build (right machines, no patch) found on PATH is **skipped** with a note, and cargo-qtest falls back to the cache or `--download`;
+* a `--qemu` binary or cached copy without the patch is **rejected with an error** instead of hanging every test until the per-test timeout.
+
+The verdict is cached per binary (path + mtime + size) in the cache directory, so only the first run pays for the probe: a cargo build of two small crates plus a single QEMU start.
+
 ### Option B: Build from Source or Clone
 
 Upstream QEMU has no ESP32 machines; use https://github.com/espressif/qemu

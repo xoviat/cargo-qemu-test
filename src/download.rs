@@ -16,6 +16,8 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 
+use crate::probe;
+
 /// Base URL of the download scripts published in the latest `kokroo/qemu`
 /// GitHub release (the patched QEMU fork the prebuilt binary comes from).
 const SCRIPT_BASE_URL: &str = "https://github.com/kokroo/qemu/releases/latest/download";
@@ -182,6 +184,34 @@ pub fn binary_exists(binary: &Path) -> bool {
     )
 }
 
+/// Resolves a QEMU binary to the actual file it denotes: explicit paths as
+/// is (when they exist), bare names by scanning `PATH` (with the platform
+/// executable suffix tried when needed).
+///
+/// Used to give `PATH`-found binaries a stable identity for verdict caching;
+/// returns `None` when nothing matches.
+pub fn resolve_binary_path(binary: &Path) -> Option<PathBuf> {
+    if binary.is_absolute() || binary.components().count() > 1 {
+        return binary.is_file().then(|| binary.to_path_buf());
+    }
+    let name = binary.file_name()?.to_string_lossy().into_owned();
+    let exe_suffix = std::env::consts::EXE_SUFFIX;
+    let candidates: &[String] = if name.ends_with(exe_suffix) {
+        std::slice::from_ref(&name)
+    } else {
+        &[name.clone(), format!("{name}{exe_suffix}")]
+    };
+    for dir in std::env::split_paths(&std::env::var_os("PATH")?) {
+        for candidate in candidates {
+            let path = dir.join(candidate);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
 /// Looks for a cached QEMU executable in the specified directory.
 pub fn find_cached_qemu_in(binary_name: &str, cdir: &Path) -> Option<PathBuf> {
     let exe_suffix = std::env::consts::EXE_SUFFIX;
@@ -321,10 +351,32 @@ pub fn ensure_qemu_binary(
     download: bool,
     verbose: bool,
 ) -> Result<PathBuf> {
+    // Xtensa test firmware reports its verdict through the OpenOCD-style
+    // semihosting trap (`break 1, 14`). Stock Espressif builds have the
+    // esp32* machines but not that trap: every test would hang until the
+    // per-test timeout. Verify each esp candidate before it is used.
+    let usable = |path: &Path| -> Result<bool> {
+        if machine.starts_with("esp32") {
+            probe::supports_semihosting(path, machine, target, verbose)
+        } else {
+            Ok(true)
+        }
+    };
+
     // 1. If user passed an explicit file path (with directory components):
     if binary.is_absolute() || binary.components().count() > 1 {
         if !binary.exists() {
             bail!("specified QEMU binary does not exist: {}", binary.display());
+        }
+        if !usable(binary)? {
+            bail!(
+                "the QEMU binary at {} does not implement the Xtensa OpenOCD semihosting \
+                 interface (`break 1, 14`) on machine `{machine}`, so it cannot run \
+                 cargo-qtest's Xtensa tests (they would hang until timeout). Build a patched \
+                 QEMU (docs/installing-qemu.md#xtensa) or point --qemu at a patched binary \
+                 such as the kokroo/qemu prebuilds.",
+                binary.display()
+            );
         }
         return Ok(binary.to_path_buf());
     }
@@ -334,9 +386,15 @@ pub fn ensure_qemu_binary(
     // 2. Check if the binary in PATH already works and supports the machine:
     if binary_exists(binary) {
         if qemu_supports_machine(binary, machine) {
-            return Ok(binary.to_path_buf());
-        }
-        if verbose {
+            if usable(binary)? {
+                return Ok(binary.to_path_buf());
+            }
+            eprintln!(
+                "qtest: `{}` supports machine `{machine}` but lacks the patched Xtensa \
+                 semihosting interface (`break 1, 14`); not using it",
+                binary.display()
+            );
+        } else if verbose {
             eprintln!(
                 "qtest: binary `{}` found in PATH but does not support machine `{machine}`",
                 binary.display()
@@ -349,18 +407,35 @@ pub fn ensure_qemu_binary(
     let is_espressif = target.starts_with("xtensa") || machine.starts_with("esp32");
     if is_espressif && binary_name.contains("xtensa") {
         let cached = find_cached_qemu(&binary_name);
+        let mut cached_semihosting_missing = false;
         if let Some(path) = &cached
             && qemu_supports_machine(path, machine)
         {
-            if verbose {
-                eprintln!("qtest: using cached QEMU binary at {}", path.display());
+            if usable(path)? {
+                if verbose {
+                    eprintln!("qtest: using cached QEMU binary at {}", path.display());
+                }
+                return Ok(path.clone());
             }
-            return Ok(path.clone());
+            cached_semihosting_missing = true;
+            eprintln!(
+                "qtest: the cached QEMU binary at {} supports machine `{machine}` but lacks \
+                 the patched Xtensa semihosting interface (`break 1, 14`)",
+                path.display()
+            );
         }
 
         if !download {
-            return Err(match &cached {
-                Some(path) => anyhow::anyhow!(
+            return Err(match (&cached, cached_semihosting_missing) {
+                (Some(path), true) => anyhow::anyhow!(
+                    "the cached QEMU binary at {} supports machine `{machine}` but does not \
+                     implement the Xtensa OpenOCD semihosting interface (`break 1, 14`), so it \
+                     cannot run Xtensa tests (they would hang until timeout).\n\
+                     Pass --download to replace it with a fresh copy from the kokroo/qemu \
+                     release (which is patched) or pass a patched binary via --qemu.",
+                    path.display()
+                ),
+                (Some(path), false) => anyhow::anyhow!(
                     "the cached QEMU binary at {} does not support machine `{machine}`.\n\
                      Pass --download to re-check it and re-download if needed (fetches the download script from the latest kokroo/qemu release, which also installs missing system runtime dependencies), \
                      or download and run that script yourself ({}) \
@@ -368,7 +443,7 @@ pub fn ensure_qemu_binary(
                     path.display(),
                     script_url()
                 ),
-                None => anyhow::anyhow!(
+                (None, _) => anyhow::anyhow!(
                     "`{binary_name}` was not found on PATH or in the cache directory {}.\n\
                      Pass --download to fetch a prebuilt binary (fetches the download script from the latest kokroo/qemu release, which also installs missing system runtime dependencies), \
                      or download and run that script yourself ({}) \
@@ -382,11 +457,29 @@ pub fn ensure_qemu_binary(
         // The user requested a download: fetch the script from the latest
         // kokroo/qemu release and run it, which repairs the cache (machine
         // check + system dependencies) and only downloads a fresh copy when
-        // the cached one is still unusable.
-        let downloaded = run_download_script(&binary_name, machine, &cache_dir(), false, verbose)?;
+        // the cached one is still unusable. A cached binary that passes the
+        // machine check but fails the semihosting probe is unusable for us,
+        // so force the script to fetch a fresh copy in that case.
+        let downloaded = run_download_script(
+            &binary_name,
+            machine,
+            &cache_dir(),
+            cached_semihosting_missing,
+            verbose,
+        )?;
         if !qemu_supports_machine(&downloaded, machine) {
             bail!(
                 "downloaded QEMU binary at {} does not support machine `{machine}`",
+                downloaded.display()
+            );
+        }
+        if !usable(&downloaded)? {
+            bail!(
+                "the downloaded QEMU binary at {} does not implement the Xtensa OpenOCD \
+                 semihosting interface (`break 1, 14`); the kokroo/qemu prebuilds should, so \
+                 the fetched archive looks wrong. Please report this at \
+                 https://github.com/xoviat/cargo-qemu-test/issues or pass a patched binary \
+                 via --qemu.",
                 downloaded.display()
             );
         }
@@ -415,6 +508,23 @@ pub fn ensure_qemu_binary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_resolve_binary_path() {
+        // An explicit path resolves to itself when it is a file...
+        let me = std::env::current_exe().unwrap();
+        assert_eq!(resolve_binary_path(&me), Some(me));
+        // ...and to nothing when it is not.
+        assert_eq!(
+            resolve_binary_path(Path::new("/path/to/nonexistent/qemu-xyz")),
+            None
+        );
+        // A bare name that is not on PATH resolves to nothing.
+        assert_eq!(
+            resolve_binary_path(Path::new("qemu-system-not-on-path-xyz")),
+            None
+        );
+    }
 
     #[test]
     fn test_cache_dir() {
@@ -467,8 +577,11 @@ mod tests {
     fn test_qemu_supports_machine_with_system_binary() {
         let binary = Path::new("qemu-system-xtensa");
         if binary_exists(binary) {
-            assert!(qemu_supports_machine(binary, "esp32"));
-            assert!(qemu_supports_machine(binary, "esp32s3"));
+            // Whether a system QEMU carries the Espressif esp32* machines is
+            // up to the install (they are not upstream QEMU), so only verify
+            // that `-M help` is parsed: a machine every xtensa build has, and
+            // one no build has.
+            assert!(qemu_supports_machine(binary, "lx60"));
             assert!(!qemu_supports_machine(binary, "nonexistent-machine-xyz"));
         }
     }
