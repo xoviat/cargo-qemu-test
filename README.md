@@ -95,8 +95,11 @@ See `examples/thumbv7em-demo` for a complete working Cortex-M project.
   table and the guest locks up at reset;
 * `-Tembedded-test.x` — the `embedded-test-linker-script` crate provides it;
 * a default `memory.x` matching the QEMU machine (MPS2-AN3x5/6: FLASH @ `0x0` 4M,
-  RAM @ `0x20000000` 4M) when your crate has no `memory.x` at its package root, plus a
-  link-search path to the package root so a root-level `memory.x` is always found.
+  RAM @ `0x20000000` 4M; ESP32/S2/S3 get their DRAM/IRAM split), plus link-search
+  paths to the package root. The layout is resolved per target, highest precedence
+  first: `memory-<target-triple>.x` at the package root (e.g.
+  `memory-xtensa-esp32s3-none-elf.x`), then a root-level `memory.x`, then the
+  built-in default.
 
 Pass `--no-linker-fixup` if your `build.rs` already passes these scripts itself (keep
 `-Tlink.x` *before* `-Tembedded-test.x` in that case).
@@ -119,7 +122,10 @@ harness = false
 ```
 
 If you link for real hardware with a custom memory layout, keep a `memory.x` at the
-package root and `cargo qtest` will pick it up. Note that plain `cargo build`/`cargo test`
+package root and `cargo qtest` will pick it up. A root `memory.x` is global: it also
+satisfies cortex-m-rt's `INCLUDE memory.x` on ARM links, so in a package with both
+ARM and xtensa qtest targets name the file `memory-<target-triple>.x` to override
+just one target's layout. Note that plain `cargo build`/`cargo test`
 (without `cargo qtest`) still needs the usual cortex-m-rt `build.rs` setup.
 
 A test file (`tests/integration.rs`):

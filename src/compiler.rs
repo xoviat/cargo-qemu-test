@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::io::BufReader;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
@@ -148,7 +148,11 @@ fn default_memory_x(target: &str) -> &'static str {
         return "MEMORY\n{\n  vectors_seg : ORIGIN = 0x40080000, LENGTH = 0x400\n  ROTEXT (rx)  : ORIGIN = 0x40080400, LENGTH = 0x3F800\n  RWTEXT (rwx) : ORIGIN = 0x400BC000, LENGTH = 0x4000\n  RODATA (r)   : ORIGIN = 0x3FFAE000, LENGTH = 0x29000\n  RWDATA (rw)  : ORIGIN = 0x3FFD7000, LENGTH = 0x29000\n}\nPROVIDE(_stack_start_cpu0 = ORIGIN(RWDATA) + LENGTH(RWDATA));\n";
     }
     if target.starts_with("xtensa-esp32s3-none") {
-        return "MEMORY\n{\n  vectors_seg : ORIGIN = 0x40370000, LENGTH = 0x400\n  ROTEXT (rx)  : ORIGIN = 0x40370400, LENGTH = 0x6FC00\n  RWTEXT (rwx) : ORIGIN = 0x403E0000, LENGTH = 0x10000\n  RODATA (r)   : ORIGIN = 0x3FC80000, LENGTH = 0xC0000\n  RWDATA (rw)  : ORIGIN = 0x3FD40000, LENGTH = 0x90000\n}\nPROVIDE(_stack_start_cpu0 = ORIGIN(RWDATA) + LENGTH(RWDATA));\n";
+        // DRAM window 0x3FC80000..0x3FDD0000 (1344 KiB) is split 896/448 KiB:
+        // the old 768/576 KiB split overflowed RODATA for test binaries with
+        // large generated vector tables while RWDATA sat nearly empty (gh-12).
+        // The stack top (= end of RWDATA) is unchanged at 0x3FDD0000.
+        return "MEMORY\n{\n  vectors_seg : ORIGIN = 0x40370000, LENGTH = 0x400\n  ROTEXT (rx)  : ORIGIN = 0x40370400, LENGTH = 0x6FC00\n  RWTEXT (rwx) : ORIGIN = 0x403E0000, LENGTH = 0x10000\n  RODATA (r)   : ORIGIN = 0x3FC80000, LENGTH = 0xE0000\n  RWDATA (rw)  : ORIGIN = 0x3FD60000, LENGTH = 0x70000\n}\nPROVIDE(_stack_start_cpu0 = ORIGIN(RWDATA) + LENGTH(RWDATA));\n";
     }
     if target.starts_with("xtensa-esp32s2-none") {
         return "MEMORY\n{\n  vectors_seg : ORIGIN = 0x40020000, LENGTH = 0x400\n  ROTEXT (rx)  : ORIGIN = 0x40020400, LENGTH = 0x37C00\n  RWTEXT (rwx) : ORIGIN = 0x40057C00, LENGTH = 0x4000\n  RODATA (r)   : ORIGIN = 0x3FFB0000, LENGTH = 0x28000\n  RWDATA (rw)  : ORIGIN = 0x3FFD8000, LENGTH = 0x28000\n}\nPROVIDE(_stack_start_cpu0 = ORIGIN(RWDATA) + LENGTH(RWDATA));\n";
@@ -162,6 +166,46 @@ fn default_memory_x(target: &str) -> &'static str {
     }
     let _ = target; // same layout on all MPS2 variants
     "MEMORY\n{\n  FLASH (rx)  : ORIGIN = 0x00000000, LENGTH = 4M\n  RAM   (rwx) : ORIGIN = 0x20000000, LENGTH = 4M\n}\n"
+}
+
+/// Stage directory holding the generated `memory.x` for `target`.
+fn memory_x_stage_dir(target: &str) -> Result<PathBuf> {
+    let dir = std::env::temp_dir().join(format!(
+        "cargo-qtest-memory-{}",
+        target.replace(['-', '.'], "_")
+    ));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// Link-search directories that resolve `memory.x` for `target`, in search
+/// order (add each with `-L`).
+///
+/// Both cortex-m-rt's `link.x` and xtensa-lx-rt's script do
+/// `INCLUDE memory.x`, so the winning layout is the first `memory.x` found on
+/// the link-search path. Precedence, highest first:
+///
+/// 1. `memory-<target-triple>.x` at the package root, staged (as `memory.x`)
+///    into a temp directory searched *before* the root, so a crate with both
+///    ARM and xtensa qtest targets can override a single layout (gh-12);
+/// 2. `memory.x` at the package root -- the global override;
+/// 3. the built-in default for the QEMU machine, staged in a temp directory.
+fn memory_x_search_dirs(manifest_dir: &Path, target: &str) -> Result<Vec<PathBuf>> {
+    let mut dirs = Vec::new();
+    let per_target = manifest_dir.join(format!("memory-{target}.x"));
+    if per_target.exists() {
+        let dir = memory_x_stage_dir(target)?;
+        std::fs::copy(&per_target, dir.join("memory.x"))
+            .with_context(|| format!("failed to stage {} as memory.x", per_target.display()))?;
+        dirs.push(dir);
+    }
+    dirs.push(manifest_dir.to_path_buf());
+    if !per_target.exists() && !manifest_dir.join("memory.x").exists() {
+        let dir = memory_x_stage_dir(target)?;
+        std::fs::write(dir.join("memory.x"), default_memory_x(target))?;
+        dirs.push(dir);
+    }
+    Ok(dirs)
 }
 
 /// Build a `--config target.<triple>.rustflags=[...]` argument that injects the
@@ -240,15 +284,7 @@ fn linker_fixup_config(cli: &Cli) -> Result<Option<String>> {
             .unwrap()
             .as_std_path()
             .to_path_buf();
-        flags.push("-C".into());
-        flags.push(format!("link-arg=-L{}", manifest_dir.display()));
-        if !manifest_dir.join("memory.x").exists() {
-            let dir = std::env::temp_dir().join(format!(
-                "cargo-qtest-memory-{}",
-                cli.target.replace(['-', '.'], "_")
-            ));
-            std::fs::create_dir_all(&dir)?;
-            std::fs::write(dir.join("memory.x"), default_memory_x(&cli.target))?;
+        for dir in memory_x_search_dirs(&manifest_dir, &cli.target)? {
             flags.push("-C".into());
             flags.push(format!("link-arg=-L{}", dir.display()));
         }
@@ -267,15 +303,7 @@ fn linker_fixup_config(cli: &Cli) -> Result<Option<String>> {
             .unwrap()
             .as_std_path()
             .to_path_buf();
-        flags.push("-C".into());
-        flags.push(format!("link-arg=-L{}", manifest_dir.display()));
-        if !manifest_dir.join("memory.x").exists() {
-            let dir = std::env::temp_dir().join(format!(
-                "cargo-qtest-memory-{}",
-                cli.target.replace(['-', '.'], "_")
-            ));
-            std::fs::create_dir_all(&dir)?;
-            std::fs::write(dir.join("memory.x"), default_memory_x(&cli.target))?;
+        for dir in memory_x_search_dirs(&manifest_dir, &cli.target)? {
             flags.push("-C".into());
             flags.push(format!("link-arg=-L{}", dir.display()));
         }
@@ -377,6 +405,58 @@ mod tests {
     fn default_memory_x_has_esp32s3_layout() {
         let m = default_memory_x("xtensa-esp32s3-none-elf");
         assert!(m.contains("ORIGIN = 0x40370000"));
-        assert!(m.contains("ORIGIN = 0x3FC80000"));
+        // gh-12: 896 KiB RODATA / 448 KiB RWDATA over the same 1344 KiB DRAM
+        // window (0x3FC80000..0x3FDD0000), stack top unchanged.
+        assert!(m.contains("RODATA (r)   : ORIGIN = 0x3FC80000, LENGTH = 0xE0000"));
+        assert!(m.contains("RWDATA (rw)  : ORIGIN = 0x3FD60000, LENGTH = 0x70000"));
+        assert!(m.contains("ORIGIN(RWDATA) + LENGTH(RWDATA)"));
+    }
+
+    /// Fresh empty package root, unique per test tag.
+    fn pkg_root(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("cargo-qtest-memx-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn memory_x_falls_back_to_builtin_default() {
+        let root = pkg_root("default");
+        let dirs = memory_x_search_dirs(&root, "xtensa-esp32s3-none-elf").unwrap();
+        assert_eq!(dirs.len(), 2);
+        assert_eq!(dirs[0], root);
+        let staged = std::fs::read_to_string(dirs[1].join("memory.x")).unwrap();
+        assert!(staged.contains("ORIGIN = 0x3FC80000"));
+    }
+
+    #[test]
+    fn root_memory_x_wins_over_default() {
+        let root = pkg_root("root");
+        std::fs::write(root.join("memory.x"), "/* root layout */\n").unwrap();
+        let dirs = memory_x_search_dirs(&root, "thumbv7em-none-eabihf").unwrap();
+        assert_eq!(dirs, vec![root]);
+    }
+
+    #[test]
+    fn per_target_memory_x_wins_over_root_memory_x() {
+        let root = pkg_root("pertarget");
+        std::fs::write(root.join("memory.x"), "/* global layout */\n").unwrap();
+        let per_target = root.join("memory-xtensa-esp32-none-elf.x");
+        std::fs::write(&per_target, "/* esp32-only layout */\n").unwrap();
+
+        let dirs = memory_x_search_dirs(&root, "xtensa-esp32-none-elf").unwrap();
+        // Staged per-target copy is searched before the package root, so the
+        // root memory.x (which cortex-m-rt's INCLUDE would otherwise pick up
+        // for ARM links too) cannot shadow it.
+        assert_eq!(dirs.len(), 2);
+        assert_eq!(dirs[1], root);
+        let staged = std::fs::read_to_string(dirs[0].join("memory.x")).unwrap();
+        assert_eq!(staged, "/* esp32-only layout */\n");
+
+        // A different target is unaffected: it still resolves to the root.
+        let other = memory_x_search_dirs(&root, "xtensa-esp32s2-none-elf").unwrap();
+        assert_eq!(other, vec![root]);
     }
 }
