@@ -115,7 +115,7 @@ pub fn build_test_artifacts(cli: &Cli) -> Result<Vec<TestArtifact>> {
 }
 
 /// Escape a string for inclusion in a TOML double-quoted string.
-fn toml_escape(s: &str) -> String {
+pub(crate) fn toml_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
@@ -137,7 +137,7 @@ fn riscv_link_script() -> &'static str {
 
 /// Default memory map for QEMU's MPS2 boards (mps2-an385/386/505): ZBTSRAM1
 /// aliased at 0x0 (boot window), ZBTSRAM2&3 at 0x20000000.
-fn default_memory_x(target: &str) -> &'static str {
+pub(crate) fn default_memory_x(target: &str) -> &'static str {
     // Chip layouts are derived from espressif/qemu's machine sources
     // (hw/xtensa/esp32.c, esp32s3.c) so -kernel ELF loading lands where the
     // emulated CPU can fetch: .vectors (exactly 0x400, 0x400-aligned) plus

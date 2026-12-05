@@ -40,6 +40,16 @@ SSE-200 memory map changed in QEMU 8.0 (the SSRAM banks moved), so the
 linker script this runner generates no longer matches older releases. The
 thumbv8m matrix is verified against QEMU 8.2.x.
 
+Xtensa targets need more than the right machine: the firmware reports test
+results through the OpenOCD-style semihosting trap (`break 1, 14`), which only
+patched QEMU builds speak (see `docs/installing-qemu.md#xtensa`). `cargo qtest`
+therefore probes every esp candidate (PATH, cache, `--qemu`) with a tiny
+generated `#![no_std]` Rust program and refuses to use a QEMU that lacks the
+interface — a stock Espressif install would otherwise hang every test until the
+per-test timeout. A PATH binary that fails the probe is skipped with a note in
+favour of the cache or `--download`; the verdict is cached per binary, so only
+the first run pays for the probe.
+
 ## How it works
 
 1. `cargo test --no-run --target <triple> --message-format=json` cross-compiles every
@@ -196,6 +206,10 @@ Built-in target defaults:
   `-bios none -m 128M`. Your crate provides `_start` (see `examples/riscv32imac-demo`).
 * **Timeouts on every test** — the firmware isn't calling the semihosting exit: check the
   machine/cpu match your target (e.g. hard-float code on an FPU-less CPU).
+* **`lacks the patched Xtensa semihosting interface (break 1, 14)`** — the QEMU in use
+  has the `esp32*` machines but not the semihosting patch the Xtensa test protocol
+  needs, so it would hang every test. Run `cargo qtest --target xtensa-... --download`
+  for the patched prebuild, or build the patched fork (`docs/installing-qemu.md#xtensa`).
 * **`cargo qtest` says "not an embedded-test binary"** — that test target lacks the
   `EMBEDDED_TEST_VERSION` symbol; did you set `harness = false` and use
   `#[embedded_test::tests]`?
