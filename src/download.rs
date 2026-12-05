@@ -11,8 +11,10 @@
 //! detection logic lives in those scripts; the Rust code only fetches and
 //! launches one.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
@@ -147,10 +149,77 @@ pub fn cache_dir() -> PathBuf {
     std::env::temp_dir().join("cargo-qtest")
 }
 
+/// Upper bound for the small probe invocations below (`--version`,
+/// `-M help`). A healthy QEMU answers in well under a second; one that wedges
+/// itself at startup would otherwise hang `cargo qtest` forever, because
+/// `Command::output()` waits indefinitely. (Real case: chocolatey's qemu
+/// 2026.12.5 shipped an sdl2-compat `SDL2.dll` that needs an `SDL3.dll` the
+/// package does not include, so every launch blocks on an error dialog.)
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Runs `cmd` with stdin closed and stdout/stderr piped, capturing the
+/// output, and kills the child if it has not exited within `timeout`.
+///
+/// Returns `Ok(None)` when the timeout elapsed (the child has been killed),
+/// and `Err` when the command could not be spawned or reaped.
+fn output_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Option<Output>> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .map(|s| std::thread::spawn(move || read_all(s)));
+    let stderr = child
+        .stderr
+        .take()
+        .map(|s| std::thread::spawn(move || read_all(s)));
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break Some(status),
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            None => std::thread::sleep(Duration::from_millis(25)),
+        }
+    };
+
+    let Some(status) = status else {
+        return Ok(None);
+    };
+    Ok(Some(Output {
+        status,
+        stdout: stdout.and_then(|t| t.join().ok()).unwrap_or_default(),
+        stderr: stderr.and_then(|t| t.join().ok()).unwrap_or_default(),
+    }))
+}
+
+fn read_all<R: Read>(mut src: R) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let _ = src.read_to_end(&mut buf);
+    buf
+}
+
 /// Checks if a QEMU binary is runnable and supports a specific machine model.
 pub fn qemu_supports_machine(binary: &Path, machine: &str) -> bool {
-    let output = match Command::new(binary).arg("-M").arg("help").output() {
-        Ok(out) => out,
+    let mut cmd = Command::new(binary);
+    cmd.args(["-M", "help"]);
+    let output = match output_with_timeout(&mut cmd, PROBE_TIMEOUT) {
+        Ok(Some(output)) => output,
+        Ok(None) => {
+            eprintln!(
+                "qtest: `{}` -M help did not answer within {:.0}s; the QEMU binary is wedged \
+                 (broken install?) and will not be used",
+                binary.display(),
+                PROBE_TIMEOUT.as_secs_f32()
+            );
+            return false;
+        }
         Err(e) => {
             eprintln!("qtest: failed to execute `{}`: {e}", binary.display());
             return false;
@@ -178,10 +247,21 @@ pub fn binary_exists(binary: &Path) -> bool {
     if binary.is_absolute() || binary.components().count() > 1 {
         return binary.exists();
     }
-    matches!(
-        Command::new(binary).arg("--version").output(),
-        Ok(status) if status.status.success()
-    )
+    let mut cmd = Command::new(binary);
+    cmd.arg("--version");
+    match output_with_timeout(&mut cmd, PROBE_TIMEOUT) {
+        Ok(Some(status)) => status.status.success(),
+        Ok(None) => {
+            eprintln!(
+                "qtest: `{}` did not answer --version within {:.0}s; the binary is wedged \
+                 (broken install?) and will not be used",
+                binary.display(),
+                PROBE_TIMEOUT.as_secs_f32()
+            );
+            false
+        }
+        Err(_) => false,
+    }
 }
 
 /// Resolves a QEMU binary to the actual file it denotes: explicit paths as
@@ -524,6 +604,58 @@ mod tests {
             resolve_binary_path(Path::new("qemu-system-not-on-path-xyz")),
             None
         );
+    }
+
+    #[cfg(unix)]
+    fn fast_command() -> Command {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo hello"]);
+        cmd
+    }
+
+    #[cfg(windows)]
+    fn fast_command() -> Command {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/c", "echo hello"]);
+        cmd
+    }
+
+    #[cfg(unix)]
+    fn slow_command() -> Command {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30"]);
+        cmd
+    }
+
+    #[cfg(windows)]
+    fn slow_command() -> Command {
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-Command", "Start-Sleep 30"]);
+        cmd
+    }
+
+    #[test]
+    fn output_with_timeout_captures_output() {
+        let mut cmd = fast_command();
+        let out = output_with_timeout(&mut cmd, Duration::from_secs(30))
+            .unwrap()
+            .expect("a fast command must exit within the timeout");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello");
+    }
+
+    #[test]
+    fn output_with_timeout_kills_wedged_command() {
+        // A QEMU that blocks at startup (e.g. a modal error dialog) must not
+        // be able to hang `cargo qtest`: the probe kills it at the deadline.
+        let mut cmd = slow_command();
+        let started = Instant::now();
+        let out = output_with_timeout(&mut cmd, Duration::from_secs(1)).unwrap();
+        assert!(
+            out.is_none(),
+            "a wedged command must be killed at the deadline"
+        );
+        assert!(started.elapsed() < Duration::from_secs(15));
     }
 
     #[test]
