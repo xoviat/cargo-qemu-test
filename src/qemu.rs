@@ -98,14 +98,10 @@ pub struct QemuOptions {
     pub extra_args: Vec<String>,
     pub timeout: Duration,
     pub verbose: bool,
+    /// Print the full captured output of passing tests (`--show-output`).
+    pub show_output: bool,
 }
 
-/// Run one embedded-test test case in a fresh QEMU instance.
-///
-/// One QEMU boot equals one device reset: QEMU answers the firmware's semihosting
-/// `SYS_GET_CMDLINE` with `run_addr <entrypoint>`, the firmware runs the test and
-/// reports the outcome via `SYS_EXIT(_EXTENDED)`, which QEMU forwards as its own
-/// process exit code (0 = success, non-zero = failure/abort).
 fn parse_qemu_version(text: &str) -> Option<(u32, u32)> {
     let tail = text.split("version ").nth(1)?;
     let (maj, rest) = tail.split_once('.')?;
@@ -471,16 +467,39 @@ fn qmp_handshake(
     }
 }
 
+/// Run one embedded-test test case in a fresh QEMU instance.
+///
+/// One QEMU boot equals one device reset: QEMU answers the firmware's semihosting
+/// `SYS_GET_CMDLINE` with `run_addr <entrypoint>`, the firmware runs the test and
+/// reports the outcome via `SYS_EXIT(_EXTENDED)`, which QEMU forwards as its own
+/// process exit code (0 = success, non-zero = failure/abort).
+///
+/// Returns the outcome — failure messages carry their output tail embedded,
+/// exactly as before — together with the raw captured console output, which
+/// [`run_one_test`] renders in full for passing tests under `--show-output`
+/// (gh-18).
 pub fn run_test_in_qemu(
     opts: &QemuOptions,
     kernel: &Path,
     entrypoint: u64,
     defmt: Option<&DefmtInfo>,
-) -> Result<(), Failed> {
+) -> (Result<(), Failed>, Vec<u8>) {
     if opts.machine.starts_with("mps2-an5") {
         let ver = qemu_version(&opts.binary).unwrap_or((0, 0));
         if ver < MIN_MPS2TZ_QEMU {
-            return Err(format!( "{} is too old for {} (found {}.{}, need >= {}.{}): the SSE-200 memory map differs before QEMU 8.0. Install qemu-system-arm >= 8.0 (see README: `apt install qemu-system-arm` on Ubuntu 24.04 / GitHub Actions `ubuntu-latest`).", opts.binary.display(), opts.machine, ver.0, ver.1, MIN_MPS2TZ_QEMU.0, MIN_MPS2TZ_QEMU.1, ) .into());
+            return (
+                Err(format!(
+                    "{} is too old for {} (found {}.{}, need >= {}.{}): the SSE-200 memory map differs before QEMU 8.0. Install qemu-system-arm >= 8.0 (see README: `apt install qemu-system-arm` on Ubuntu 24.04 / GitHub Actions `ubuntu-latest`).",
+                    opts.binary.display(),
+                    opts.machine,
+                    ver.0,
+                    ver.1,
+                    MIN_MPS2TZ_QEMU.0,
+                    MIN_MPS2TZ_QEMU.1,
+                )
+                .into()),
+                Vec::new(),
+            );
         }
     }
     let mut cmd = Command::new(&opts.binary);
@@ -510,7 +529,10 @@ pub fn run_test_in_qemu(
     // every mps2-an5 test (gh-10).
     let tz_reset = opts.machine.starts_with("mps2-an5");
     let mon_path = if tz_reset {
-        let path = monitor_socket_path()?;
+        let path = match monitor_socket_path() {
+            Ok(path) => path,
+            Err(failed) => return (Err(failed), Vec::new()),
+        };
         // A crashed earlier run can leave its socket file behind; QEMU cannot
         // bind over an existing file.
         let _ = std::fs::remove_file(&path);
@@ -531,12 +553,18 @@ pub fn run_test_in_qemu(
         eprintln!("qtest: `{cmd:?}`");
     }
 
-    let mut child = cmd.spawn().map_err(|e| {
-        Failed::from(format!(
-            "failed to spawn `{}`: {e}. Is QEMU installed? Use --qemu <path> if it is not in PATH.",
-            opts.binary.display()
-        ))
-    })?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            return (
+                Err(Failed::from(format!(
+                    "failed to spawn `{}`: {e}. Is QEMU installed? Use --qemu <path> if it is not in PATH.",
+                    opts.binary.display()
+                ))),
+                Vec::new(),
+            );
+        }
+    };
 
     // Capture QEMU's stdio (serial + semihosting console) so it cannot deadlock,
     // and show the tail of it whenever a test fails. The readers start before
@@ -587,10 +615,14 @@ pub fn run_test_in_qemu(
                 let _ = child.wait();
                 // Let the reader threads drain QEMU's stderr before snapshotting.
                 std::thread::sleep(Duration::from_millis(20));
-                let tail = output_report(&output.lock().unwrap(), defmt);
-                return Err(Failed::from(format!(
-                    "monitor handshake failed: {msg}{tail}"
-                )));
+                let output = output.lock().unwrap().clone();
+                return (
+                    Err(Failed::from(format!(
+                        "monitor handshake failed: {msg}{}",
+                        output_report(&output, defmt)
+                    ))),
+                    output,
+                );
             }
         }
     }
@@ -608,17 +640,25 @@ pub fn run_test_in_qemu(
                         if start.elapsed() > opts.timeout {
                             let _ = child.kill();
                             let _ = child.wait();
-                            return Err(Failed::from(format!(
-                                "timed out after {}s (adjust with --timeout){}",
-                                opts.timeout.as_secs(),
-                                output_report(&output.lock().unwrap(), defmt)
-                            )));
+                            let output = output.lock().unwrap().clone();
+                            return (
+                                Err(Failed::from(format!(
+                                    "timed out after {}s (adjust with --timeout){}",
+                                    opts.timeout.as_secs(),
+                                    output_report(&output, defmt)
+                                ))),
+                                output,
+                            );
                         }
                         std::thread::sleep(Duration::from_millis(50));
                     }
                     Err(e) => {
                         let _ = child.kill();
-                        return Err(Failed::from(format!("error waiting for qemu: {e}")));
+                        let output = output.lock().unwrap().clone();
+                        return (
+                            Err(Failed::from(format!("error waiting for qemu: {e}"))),
+                            output,
+                        );
                     }
                 }
             }
@@ -630,33 +670,49 @@ pub fn run_test_in_qemu(
     let output = output.lock().unwrap().clone();
 
     match status.code() {
-        Some(0) => Ok(()),
-        Some(code) => Err(Failed::from(format!(
-            "firmware exited with status {code}{}",
-            output_report(&output, defmt)
-        ))),
-        None => Err(Failed::from(
-            "qemu terminated by signal (guest crashed at boot -- check vector table, target and machine setup)",
-        )),
+        Some(0) => (Ok(()), output),
+        Some(code) => (
+            Err(Failed::from(format!(
+                "firmware exited with status {code}{}",
+                output_report(&output, defmt)
+            ))),
+            output,
+        ),
+        None => (
+            Err(Failed::from(
+                "qemu terminated by signal (guest crashed at boot -- check vector table, target and machine setup)",
+            )),
+            output,
+        ),
+    }
+}
+
+/// Decode captured console output into printable lines: decoded defmt log
+/// lines when the firmware uses defmt (the bytes on the semihosting console
+/// are encoded frames), otherwise the raw text as-is. Shared by the failure
+/// tail ([`output_report`]) and `--show-output` ([`render_show_output`]).
+fn decode_lines(output: &[u8], defmt: Option<&DefmtInfo>) -> Vec<String> {
+    match defmt {
+        Some(info) => info.decode_output(output),
+        None => String::from_utf8_lossy(output)
+            .lines()
+            .map(str::to_owned)
+            .collect(),
     }
 }
 
 /// Render the captured QEMU output shown when a test fails: decoded defmt log
-/// lines when the firmware uses defmt (the bytes on the semihosting console are
-/// encoded frames), otherwise the raw text tail.
+/// lines when the firmware uses defmt, otherwise the raw text tail.
 fn output_report(output: &[u8], defmt: Option<&DefmtInfo>) -> String {
     const MAX_LINES: usize = 20;
-    let lines: Vec<String> = match defmt {
-        Some(info) => info.decode_output(output),
-        None => {
-            const MAX_BYTES: usize = 4000;
-            let start = output.len().saturating_sub(MAX_BYTES);
-            String::from_utf8_lossy(&output[start..])
-                .lines()
-                .map(str::to_owned)
-                .collect()
-        }
+    const MAX_BYTES: usize = 4000;
+    // Defmt frames must not be cut mid-stream, so they decode over the whole
+    // buffer; plain text only needs the tail.
+    let window = match defmt {
+        Some(_) => output,
+        None => &output[output.len().saturating_sub(MAX_BYTES)..],
     };
+    let lines = decode_lines(window, defmt);
     let tail = if lines.len() > MAX_LINES {
         &lines[lines.len() - MAX_LINES..]
     } else {
@@ -672,16 +728,80 @@ fn output_report(output: &[u8], defmt: Option<&DefmtInfo>) -> String {
     }
 }
 
+// ---------------------------------------------------------------------------
+// --show-output: full output of passing tests (gh-18)
+// ---------------------------------------------------------------------------
+
+/// Process-wide lock held while one `--show-output` block is written, so
+/// tests running in parallel can never interleave their blocks.
+static SHOW_OUTPUT_LOCK: Mutex<()> = Mutex::new(());
+
+/// Render the full captured output of a passing test for `--show-output`:
+/// every line (no tail truncation), decoded through the same plain-text/defmt
+/// path as [`output_report`], framed with the test name so parallel blocks
+/// stay attributable.
+fn render_show_output(name: &str, output: &[u8], defmt: Option<&DefmtInfo>) -> String {
+    let lines = decode_lines(output, defmt);
+    format!(
+        "--- qemu output ({name}) ---\n{}\n--- end ---",
+        lines.join("\n")
+    )
+}
+
+/// Write one complete `--show-output` block to `out`: render first, then
+/// write it in a single critical section guarded by [`SHOW_OUTPUT_LOCK`].
+fn write_show_output_block(
+    out: &mut impl Write,
+    name: &str,
+    output: &[u8],
+    defmt: Option<&DefmtInfo>,
+) {
+    if output.is_empty() {
+        return;
+    }
+    let block = render_show_output(name, output, defmt);
+    let _guard = SHOW_OUTPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = out.write_all(block.as_bytes());
+    // Trailing newline: the next libtest result line starts on its own line.
+    let _ = out.write_all(b"\n");
+    let _ = out.flush();
+}
+
+/// Print the full captured output of one passing test (`--show-output`).
+/// Nothing is printed when the guest produced no output at all.
+fn emit_show_output(name: &str, output: &[u8], defmt: Option<&DefmtInfo>) {
+    let stdout = io::stdout();
+    write_show_output_block(&mut stdout.lock(), name, output, defmt);
+}
+
+/// Whether `--show-output` should print this run's full captured output.
+///
+/// A real failure carries its output tail inside its error message (shown
+/// exactly once — never duplicated, gh-18); passes and should_panic passes
+/// surface their output nowhere else, so they qualify. The `Err` of a
+/// should_panic test is discarded by [`run_one_test`], so printing its block
+/// cannot duplicate anything either.
+fn should_show_output(outcome: &Result<(), Failed>, should_panic: bool) -> bool {
+    outcome.is_ok() || should_panic
+}
+
 /// Run a single test case. A fresh QEMU instance acts as a device reset; the
 /// firmware's semihosting exit code decides the outcome. `should_panic` is
 /// inverted here because libtest-mimic 0.8 leaves it to the runner.
+///
+/// With `--show-output` (gh-18) the full captured console output of a passing
+/// test is printed under [`SHOW_OUTPUT_LOCK`]; failing tests keep showing
+/// only the tail embedded in their message.
 pub fn run_one_test(
     opts: &QemuOptions,
     kernel: &Path,
     test: &EmbeddedTest,
     defmt: Option<&DefmtInfo>,
 ) -> Result<(), libtest_mimic::Failed> {
-    let outcome = run_test_in_qemu(opts, kernel, test.entrypoint, defmt);
+    let (outcome, output) = run_test_in_qemu(opts, kernel, test.entrypoint, defmt);
+    if opts.show_output && should_show_output(&outcome, test.should_panic) {
+        emit_show_output(&test.name, &output, defmt);
+    }
     if test.should_panic {
         match outcome {
             Ok(()) => Err(libtest_mimic::Failed::from(
@@ -838,6 +958,114 @@ mod tests {
             qmp_unix_arg(Path::new("/tmp/x.sock")),
             OsString::from("unix:/tmp/x.sock,server,nowait")
         );
+    }
+
+    // ---- --show-output (gh-18) ------------------------------------------
+
+    #[test]
+    fn show_output_renders_full_output_while_the_failure_tail_stays_capped() {
+        let output: String = (0..50).map(|i| format!("line {i}\n")).collect();
+        let block = render_show_output("tests::quiet", output.as_bytes(), None);
+        assert!(
+            block.starts_with("--- qemu output (tests::quiet) ---"),
+            "{block}"
+        );
+        assert!(block.ends_with("--- end ---"), "{block}");
+        assert!(block.contains("line 0"), "head must survive: {block}");
+        assert!(block.contains("line 49"), "{block}");
+
+        // The failure tail keeps its 20-line cap: default behavior unchanged.
+        let tail = output_report(output.as_bytes(), None);
+        assert!(!tail.contains("line 0"), "tail must stay capped: {tail}");
+        assert!(tail.contains("line 49"), "{tail}");
+    }
+
+    #[test]
+    fn show_output_decodes_defmt_for_passing_tests() {
+        use crate::defmt::fixtures::{frame, synthetic_table};
+        let info = synthetic_table();
+        let mut bytes = frame(2, &[7]); // INFO  qtest canary 7
+        bytes.extend_from_slice(b"plain semihosting line\n");
+        let block = render_show_output("passing", &bytes, Some(&info));
+        assert!(block.contains("qtest canary 7"), "{block}");
+        assert!(block.contains("plain semihosting line"), "{block}");
+        assert!(
+            block.starts_with("--- qemu output (passing) ---"),
+            "{block}"
+        );
+    }
+
+    #[test]
+    fn failure_output_is_never_shown_twice() {
+        let failed: Result<(), Failed> = Err(Failed::from("boom".to_string()));
+        let passed: Result<(), Failed> = Ok(());
+        // A real failure's tail rides inside the error message: no block.
+        assert!(!should_show_output(&failed, false));
+        // A should_panic pass discards its Failed (tail included), so the
+        // block is the only place its output appears.
+        assert!(should_show_output(&failed, true));
+        // Plain passes and a should_panic test that did not panic surface
+        // their output nowhere else.
+        assert!(should_show_output(&passed, false));
+        assert!(should_show_output(&passed, true));
+    }
+
+    #[test]
+    fn show_output_prints_nothing_when_the_guest_said_nothing() {
+        let mut buf = Vec::new();
+        write_show_output_block(&mut buf, "quiet", b"", None);
+        assert!(buf.is_empty(), "{}", String::from_utf8_lossy(&buf));
+    }
+
+    /// A sink that accepts only part of each `write`, so `write_all` loops —
+    /// the exact window in which unguarded concurrent blocks would tear.
+    struct TearingSink(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for TearingSink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let n = (buf.len() / 2).max(1).min(buf.len());
+            self.0.lock().unwrap().extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn parallel_show_output_blocks_stay_intact() {
+        const THREADS: usize = 8;
+        const EACH: usize = 40;
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let writers: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let sink = Arc::clone(&sink);
+                std::thread::spawn(move || {
+                    let mut out = TearingSink(sink);
+                    for _ in 0..EACH {
+                        write_show_output_block(
+                            &mut out,
+                            &format!("test_{t}"),
+                            format!("payload {t}\n").as_bytes(),
+                            None,
+                        );
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().expect("writer thread");
+        }
+        let text = String::from_utf8(sink.lock().unwrap().clone()).expect("utf8");
+        for t in 0..THREADS {
+            let block = format!("--- qemu output (test_{t}) ---\npayload {t}\n--- end ---");
+            assert_eq!(
+                text.matches(&block).count(),
+                EACH,
+                "torn or missing blocks in:\n{text}"
+            );
+        }
     }
 
     // ---- QMP handshake against a scripted fake server (gh-10) ------------

@@ -72,6 +72,11 @@ the first run pays for the probe.
    output is decoded with [`defmt-decoder`](https://crates.io/crates/defmt-decoder)
    into readable log lines; plain-text output passes through untouched. Use
    `--defmt`/`--no-defmt` to force or disable this per run.
+6. `cargo qtest --show-output` (alias `--nocapture`) also prints the full captured
+   console output of *passing* tests, decoded through the same plain-text/defmt
+   path and framed with the test name so parallel runs stay readable. Failing
+   tests keep showing only the output tail embedded in their message — never
+   twice.
 
 ## Installation
 
@@ -173,10 +178,17 @@ inside the lib (the `harness = false` on `[lib]` makes cargo compile it as the t
 $ cargo qtest                                  # default target: thumbv7em-none-eabihf
 $ cargo qtest --target thumbv7em-none-eabi --release
 $ cargo qtest --features foo,bar --test integration
+$ cargo qtest --show-output                    # also print passing tests' QEMU output
 $ cargo qtest -- --ignored                     # harness args after `--`
 $ cargo qtest -- --format json                 # IDE-friendly output
 $ cargo qtest --test-threads 1                 # serial QEMU runs
 ```
+
+Everything after `--` is forwarded verbatim to the test harness; the same
+examples appear in the footer of `cargo qtest --help`, which also spells out
+the difference between `--test <NAME>` (selects the Cargo integration-test
+target to build) and a positional filter (selects test cases within the built
+artifacts).
 
 | Flag | Meaning |
 |---|---|
@@ -188,6 +200,7 @@ $ cargo qtest --test-threads 1                 # serial QEMU runs
 | `--machine <M>` / `--cpu <C>` | QEMU `-M` / `-cpu` overrides |
 | `--qemu-arg <ARG>` | raw extra argument passed to QEMU (repeatable) |
 | `--timeout <SEC>` | per-test kill timeout (default 60) |
+| `--show-output` / `--nocapture` | also print the full captured QEMU/semihosting output of passing tests (failures keep showing their tail, never twice) |
 | `--defmt` / `--no-defmt` | force (or disable) defmt decoding of failed-test output; default: auto-detect from the ELF's `.defmt` section |
 | `--verbose` | print each QEMU command line |
 
