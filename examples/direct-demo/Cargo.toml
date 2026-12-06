@@ -1,0 +1,35 @@
+[package]
+name = "direct-demo"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# The direct pattern: tests written against `embedded-test` itself (no
+# `qemu-test` facade), run by:
+#   `cargo qtest --target <triple>` -> bare-metal under QEMU on every
+#   supported (32-bit embedded) target: Cortex-M, RISC-V and Xtensa.
+# Never built for the std host — everything below is target-gated.
+[lib]
+harness = false
+
+[[test]]
+name = "integration"
+harness = false
+
+# `stdio` gates semihosting::println!; embedded-test needs its xtensa
+# semihosting protocol (and semihosting the OpenOCD-style trap the patched
+# espressif QEMU implements) only on ESP targets.
+[target.'cfg(all(target_os = "none", not(target_arch = "xtensa")))'.dependencies]
+embedded-test = "0.7.2"
+semihosting = { version = "0.1", features = ["stdio"] }
+
+[target.'cfg(all(target_os = "none", target_arch = "xtensa"))'.dependencies]
+embedded-test = { version = "0.7.2", features = ["xtensa-semihosting"] }
+semihosting = { version = "0.1", features = ["stdio", "openocd-semihosting"] }
+xtensa-lx-rt = "0.23"
+
+# Firmware runtimes: cortex-m-rt provides the vector table / reset handler on
+# Cortex-M; RISC-V needs no runtime crate (a tiny hand-rolled `_start` lives
+# in src/lib.rs).
+[target.'cfg(all(target_os = "none", target_arch = "arm"))'.dependencies]
+cortex-m-rt = "0.7"

@@ -5,14 +5,15 @@ harness — under **QEMU** on a cross target, with a plain `cargo qtest` command
 
 ```
 $ cargo qtest
-running 6 tests
+running 7 tests
+test direct_demo::tests::adds_correctly        ... ok
+test direct_demo::tests::fails_on_bug          ... FAILED
+test direct_demo::tests::ignored_example       ... ignored
+test direct_demo::tests::panics_as_expected    ... ok
 test integration::tests::basic_math            ... ok
 test integration::tests::result_err_is_failure ... ok
-test thumbv7em_demo::tests::adds_correctly     ... ok
-test thumbv7em_demo::tests::fails_on_bug       ... FAILED
-test thumbv7em_demo::tests::ignored_example    ... ignored
-test thumbv7em_demo::tests::panics_as_expected ... ok
-test result: FAILED. 4 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out
+test integration::tests::show_output_marker    ... ok
+test result: FAILED. 5 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out
 ```
 
 ## Requirements
@@ -32,7 +33,7 @@ Supported per target family:
 |---|---|---|
 | `thumbv6m`/`thumbv7m`/`thumbv7em` | `mps2-an385`/`mps2-an386` | any recent |
 | `thumbv8m.*` | `mps2-an505` | **8.0** |
-| `riscv32*`/`riscv64*` | `virt` | any recent |
+| `riscv32*` | `virt` | any recent |
 | `xtensa-esp32*` | `esp32`/`esp32s2`/`esp32s3` | any recent |
 
 `thumbv8m` targets are rejected with an explanatory error on QEMU < 8.0: the
@@ -49,6 +50,25 @@ interface — a stock Espressif install would otherwise hang every test until th
 per-test timeout. A PATH binary that fails the probe is skipped with a note in
 favour of the cache or `--download`; the verdict is cached per binary, so only
 the first run pays for the probe.
+
+## Supported targets
+
+A **supported target** is one `cargo-qtest` can build *and run* inside QEMU.
+That currently means 32-bit embedded targets:
+
+| Architecture | Targets |
+|---|---|
+| Cortex-M | `thumbv6m-none-eabi`, `thumbv7m-none-eabi`, `thumbv7em-none-eabi{,hf}`, `thumbv8m.base-none-eabi`, `thumbv8m.main-none-eabi{,hf}` |
+| RISC-V (32-bit) | `riscv32imac-unknown-none-elf`, `riscv32imc-unknown-none-elf` |
+| Xtensa | `xtensa-esp32-none-elf`, `xtensa-esp32s3-none-elf` (patched Espressif QEMU fork; `xtensa-esp32s2-none-elf` has no machine in the current snapshot — see `docs/xtensa-status.md`) |
+
+64-bit targets (`aarch64-unknown-none*`, `riscv64*`) are **not supported**:
+cargo-qtest injects no startup code or link script for them, so nothing can
+link — let alone run — there today.
+
+Both examples in `examples/` build on every target in this table:
+`direct-demo` never builds for the std host, while `dual-demo` additionally
+runs under plain `cargo test`.
 
 ## How it works
 
@@ -88,12 +108,10 @@ $ sudo apt install qemu-system-arm
 
 | Example | Target(s) | Demonstrates |
 |---|---|---|
-| `examples/thumbv7em-demo` | `thumbv7em-none-eabihf` | classic Cortex-M setup; prints from tests via `semihosting::println!`; `fails_on_bug` intentionally fails |
-| `examples/dual-demo` | host **and** `thumbv7em-none-eabihf` / `riscv32imac-unknown-none-elf` / `xtensa-esp32-none-elf` | the `qemu-test` macro: one `#[qemu_test::tests]` module run by `cargo test` (std host) and `cargo qtest` (no_std, QEMU) on three architectures |
-| `examples/xtensa-esp32-demo` | `xtensa-esp32-none-elf` | same pattern for Xtensa/ESP32: needs the Espressif Rust toolchain and the patched espressif QEMU fork (`docs/building-esp-qemu.md`) |
-| `examples/riscv32imac-demo` | `riscv32imac-unknown-none-elf` | hand-rolled `_start`, no runtime crates; direct `qemu-system-riscv32 -bios none` boot |
+| `examples/direct-demo` | every supported target (no std-host build) | the direct `embedded-test` pattern: target-gated `cortex-m-rt`/`xtensa-lx-rt`, a hand-rolled RISC-V `_start`, printing via `semihosting::println!`; `fails_on_bug` intentionally fails |
+| `examples/dual-demo` | host **and** every supported target | the `qemu-test` macro: one `#[qemu_test::tests]` module run by `cargo test` (std host) and `cargo qtest` (no_std, QEMU) |
 
-See `examples/thumbv7em-demo` for a complete working Cortex-M project.
+See `examples/direct-demo` for a complete working project.
 
 ## Setting up your firmware crate
 
@@ -199,16 +217,14 @@ artifacts).
 | `--show-output` / `--nocapture` | also print the full captured QEMU/semihosting output of passing tests (failures keep showing their tail, never twice) |
 | `--verbose` | print each QEMU command line |
 
-Built-in target defaults:
+Built-in target defaults (supported targets only):
 
 | Target | QEMU | machine | cpu |
 |---|---|---|---|
 | `thumbv6m-none-eabi`, `thumbv7m-*` | `qemu-system-arm` | `mps2-an385` | `cortex-m3` |
 | `thumbv7em-*` | `qemu-system-arm` | `mps2-an386` | `cortex-m4` |
-| `thumbv8m.main-*` | `qemu-system-arm` | `mps2-an505` | `cortex-m33` |
-| `aarch64-unknown-none*` | `qemu-system-aarch64` | `virt` | `cortex-a53` |
+| `thumbv8m.base-*`, `thumbv8m.main-*` | `qemu-system-arm` | `mps2-an505` | `cortex-m33` |
 | `riscv32imac/…` | `qemu-system-riscv32` | `virt` | — |
-| `riscv64gc/…` | `qemu-system-riscv64` | `virt` | — |
 
 ## Printing from tests
 
@@ -229,7 +245,7 @@ QEMU forwards the writes to the console; `cargo qtest` captures them and shows
 them in the failure tail, or in full for passing tests with `--show-output`.
 `embedded-test` already pulls `semihosting` in, but *without* the `stdio`
 feature — declaring it as your own dependency just unifies the feature on the
-same crate version. Working example: `examples/thumbv7em-demo`.
+same crate version. Working example: `examples/direct-demo`.
 
 ## Troubleshooting
 
@@ -238,7 +254,7 @@ same crate version. Working example: `examples/thumbv7em-demo`.
   and verify with `readelf -S <elf> | grep vector_table`.
 * **Bare-metal RISC-V** needs no runtime crate: `cargo qtest` generates a minimal
   linker script (RAM @ `0x80000000`, 128 MiB, `ENTRY(_start)`) and boots QEMU with
-  `-bios none -m 128M`. Your crate provides `_start` (see `examples/riscv32imac-demo`).
+  `-bios none -m 128M`. Your crate provides `_start` (see `examples/direct-demo`).
 * **Timeouts on every test** — the firmware isn't calling the semihosting exit: check the
   machine/cpu match your target (e.g. hard-float code on an FPU-less CPU).
 * **`lacks the patched Xtensa semihosting interface (break 1, 14)`** — the QEMU in use

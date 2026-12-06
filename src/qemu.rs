@@ -23,7 +23,7 @@ pub struct QemuTarget {
 /// Built-in QEMU selection for common embedded targets.
 pub fn qemu_for_target(target: &str) -> Option<QemuTarget> {
     Some(match target {
-        "thumbv6m-none-eabi" | "thumbv7m-none-eabi" | "thumbv7m-none-eabihf" => QemuTarget {
+        "thumbv6m-none-eabi" | "thumbv7m-none-eabi" => QemuTarget {
             system: "qemu-system-arm",
             machine: "mps2-an385",
             cpu: Some("cortex-m3"),
