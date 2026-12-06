@@ -149,7 +149,7 @@ jobs:
 
           # direct-demo: expected to fail overall (fails_on_bug is intentional).
           set +e
-          cargo qtest --target "$TARGET" $ARGS > direct.log 2>&1
+          (cd examples/direct-demo && cargo qtest --target "$TARGET" $ARGS) > direct.log 2>&1
           status=$?
           set -e
           cat direct.log
@@ -160,7 +160,7 @@ jobs:
           grep -q "FAILED" direct.log
 
           # dual-demo: the same suite must pass on every architecture.
-          cargo qtest --target "$TARGET" $ARGS > dual.log 2>&1
+          (cd examples/dual-demo && cargo qtest --target "$TARGET" $ARGS) > dual.log 2>&1
           cat dual.log
           grep -q "shared_cases" dual.log
           grep -q "overflow_fails" dual.log
@@ -171,8 +171,8 @@ jobs:
           # --list / ignored-only runs start no QEMU.
           if [ "${{ matrix.gh18 }}" = "true" ]; then
             set +e
-            cargo qtest --target "$TARGET" > default.log 2>&1
-            cargo qtest --target "$TARGET" --show-output > show.log 2>&1
+            (cd examples/direct-demo && cargo qtest --target "$TARGET") > default.log 2>&1
+            (cd examples/direct-demo && cargo qtest --target "$TARGET" --show-output) > show.log 2>&1
             set -e
             cat default.log
             echo "===== cargo qtest --show-output ====="
@@ -189,12 +189,12 @@ jobs:
               echo "failing test also got a --show-output block (duplicated output)"
               exit 1
             fi
-            cargo qtest --target "$TARGET" -- --list > list.log 2>&1
+            (cd examples/direct-demo && cargo qtest --target "$TARGET" -- --list) > list.log 2>&1
             if grep -q "qemu output" list.log; then
               echo "--list produced QEMU output"
               exit 1
             fi
-            cargo qtest --target "$TARGET" --show-output -- --ignored > ignored.log 2>&1
+            (cd examples/direct-demo && cargo qtest --target "$TARGET" --show-output -- --ignored) > ignored.log 2>&1
             if grep -q "qemu output" ignored.log; then
               echo "an ignored-only run produced QEMU output"
               exit 1
