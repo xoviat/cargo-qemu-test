@@ -603,12 +603,16 @@ mod tests {
         assert!(err.to_string().contains("failed to spawn"), "{err:#}");
     }
 
-    /// Deterministic `ETXTBSY`: a script that another handle has open for
-    /// writing cannot be exec'd. While the writer holds the file every retry
-    /// fails (so the call errors out after the bounded budget); once the
-    /// writer is gone the next spawn succeeds — the transient condition the
-    /// CI runner hit in `rejects_qemu_exiting_with_other_code`.
-    #[cfg(unix)]
+    /// Deterministic `ETXTBSY`: on Linux a script that another handle has
+    /// open for writing cannot be exec'd. While the writer holds the file
+    /// every retry fails (so the call errors out after the bounded budget);
+    /// once the writer is gone the next spawn succeeds — the transient
+    /// condition the CI runner hit in `rejects_qemu_exiting_with_other_code`.
+    ///
+    /// Linux-only: Darwin does not raise `ETXTBSY` for `#!` scripts (macOS
+    /// allows the exec while the file is open for write), so the premise
+    /// holds only where the flake actually occurred.
+    #[cfg(target_os = "linux")]
     #[test]
     fn spawn_waits_out_a_binary_held_open_for_write() {
         let dir = scratch("busy");
