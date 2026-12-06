@@ -216,7 +216,7 @@ jobs:
             exit 1
           fi
           grep -q "FAILED" "$RUNNER_TEMP/qtest-demo.log"
-      - name: gh-18: --show-output prints passing output, never duplicates failures
+      - name: "gh-18: --show-output prints passing output, never duplicates failures"
         working-directory: examples/thumbv7em-demo
         run: |
           set +e
