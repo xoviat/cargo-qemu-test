@@ -5,8 +5,10 @@ edition = "2021"
 publish = false
 
 # One suite, written once via qemu-test, run by two commands:
-#   `cargo test`  -> std host, libtest-mimic harness (libtest-compatible output)
-#   `cargo qtest` -> no_std embedded, embedded-test harness under QEMU
+#   `cargo test`                    -> std host, libtest-mimic harness
+#                                      (libtest-compatible output)
+#   `cargo qtest --target <triple>`  -> no_std embedded, embedded-test harness
+#                                      under QEMU on Cortex-M, RISC-V or Xtensa
 [lib]
 harness = false
 
@@ -15,10 +17,7 @@ name = "suite"
 harness = false
 
 [dev-dependencies]
-# The only harness dependency: embedded-test (QEMU side) and libtest-mimic
-# (host side) are both re-exported through this facade.
+# The only dependency: embedded-test (QEMU side), libtest-mimic (host side)
+# and the bare-metal runtime force-link all come through this facade — no
+# target-gated runtime crates are needed on any architecture.
 qemu-test = { path = "../../qemu-test" }
-
-# The firmware runtime (vector table / reset handler) — only the target needs it.
-[target.'cfg(target_os = "none")'.dependencies]
-cortex-m-rt = "0.7.6"

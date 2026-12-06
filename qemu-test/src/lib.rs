@@ -61,11 +61,15 @@
 //! ```
 //!
 //! In `src/lib.rs`, gate the module with `#[cfg(test)]`; integration test files
-//! need `#![cfg_attr(target_os = "none", no_std, no_main)]` at the top. Your
-//! firmware runtime (e.g. `cortex-m-rt`) stays a target-gated *regular*
-//! dependency. Neither harness needs a direct dependency: `embedded-test` and
-//! `libtest-mimic` are both re-exported through this facade (and pinned to the
-//! versions `cargo-qtest` was tested against).
+//! need `#![cfg_attr(target_os = "none", no_std, no_main)]` at the top. Neither
+//! harness needs a direct dependency: `embedded-test` and `libtest-mimic` are
+//! both re-exported through this facade (and pinned to the versions
+//! `cargo-qtest` was tested against). The attribute also force-links the
+//! firmware runtime for the target through this facade — `cortex-m` +
+//! `cortex-m-rt` on Cortex-M, `xtensa-lx-rt` on Xtensa — and emits
+//! cargo-qtest's riscv32 `_start` stub, so test files carry no
+//! `use cortex_m_rt as _;` or startup-asm boilerplate. Declare your own
+//! target-gated runtime dependency only if your code calls into it directly.
 //!
 //! # Rules and escape hatches
 //!
@@ -116,3 +120,26 @@ pub use embedded_test::*;
 /// Not public API in the semver sense.
 #[cfg(not(target_os = "none"))]
 pub use libtest_mimic;
+
+// --- bare-metal runtime force-links (emitted by the macro's expansion) ------
+// The `#[qemu_test::tests]` expansion writes `use ::qemu_test::cortex_m as _;`
+// (etc.) gated to the target architecture: the `as _` import marks the crate as
+// used so its startup objects (vector table, reset handler) are pulled into the
+// test binary — the boilerplate test files used to spell out by hand. Not
+// public API in the semver sense.
+
+/// Force-link target for Cortex-M targets: `cortex-m`.
+#[doc(hidden)]
+#[cfg(all(target_os = "none", target_arch = "arm"))]
+pub use cortex_m;
+
+/// Force-link target for Cortex-M targets: `cortex-m-rt` (vector table and
+/// reset handler; its `link.x` is what `cargo-qtest` injects via rustflags).
+#[doc(hidden)]
+#[cfg(all(target_os = "none", target_arch = "arm"))]
+pub use cortex_m_rt;
+
+/// Force-link target for Xtensa (ESP32) targets: `xtensa-lx-rt`.
+#[doc(hidden)]
+#[cfg(all(target_os = "none", target_arch = "xtensa"))]
+pub use xtensa_lx_rt;

@@ -8,7 +8,7 @@ mod tests {
 
     #[test]
     fn basic_math() {
-        assert_eq!(thumbv7em_demo::add(20, 22), 42);
+        assert_eq!(direct_demo::add(20, 22), 42);
     }
 
     #[test]
@@ -16,7 +16,7 @@ mod tests {
         // Prints to the QEMU console only: silent by default, shown by
         // `cargo qtest --show-output` (gh-18).
         semihosting::println!("qtest show-output canary");
-        assert_eq!(thumbv7em_demo::add(20, 22), 42);
+        assert_eq!(direct_demo::add(20, 22), 42);
     }
 
     #[test]

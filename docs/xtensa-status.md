@@ -54,7 +54,7 @@ Root cause and fix:
 With these fixes applied (available via `docs/patches/0001-xtensa-openocd-semihosting.patch` or
 the pre-patched fork at https://github.com/kokroo/qemu branch `esp-develop-semihosting`),
 all tests pass cleanly:
-- `xtensa-esp32-demo`: 4 passed, 0 failed, 2 ignored.
+- `xtensa-esp32-demo` (since consolidated into `examples/direct-demo`): 4 passed, 0 failed, 2 ignored.
 
 ## Reproducing the full loop from scratch
 
@@ -67,7 +67,7 @@ all tests pass cleanly:
 3. Env: RUSTUP_TOOLCHAIN=esp, CARGO_UNSTABLE_BUILD_STD=core,
    CARGO_UNSTABLE_BUILD_STD_FEATURES=compiler-builtins-mem,
    PATH including the gcc bin dir.
-4. Run: cd examples/xtensa-esp32-demo && cargo qtest
+4. Run: cd examples/direct-demo && cargo qtest
    --target xtensa-esp32-none-elf --qemu /path/to/qemu-system-xtensa -v
 
 ## Known quirks

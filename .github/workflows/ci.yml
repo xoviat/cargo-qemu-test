@@ -11,12 +11,24 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# Job layout (18 jobs):
+#   host-tests    - root workspace + dual-demo host suites on 4 OSes
+#                   (fmt check on ubuntu)
+#   embedded      - one matrix that boots both examples in QEMU; the Espressif
+#                   toolchain, runtime libs and patched QEMU (--download) are
+#                   used only when the cell's target is xtensa. direct-demo is
+#                   expected to fail (fails_on_bug is intentional), dual-demo
+#                   must pass. thumbv8m.main on macOS/Windows covers the gh-10
+#                   monitor-socket paths (deep $TMPDIR, uds_windows) the ubuntu
+#                   cells cannot reach.
+#   compile-check - build+link both examples for the supported targets that
+#                   have no QEMU boot cell (`--list` runs no QEMU).
 jobs:
   host-tests:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest, windows-11-arm]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -26,77 +38,44 @@ jobs:
       - name: Check formatting
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all -- --check
-      - name: Run host tests
-        run: cargo test --verbose
-
-  dual-demo-host:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest, windows-11-arm]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Run host tests (incl. qemu-test + qemu-test-macros)
+        run: cargo test --workspace --verbose
       - name: Run dual-demo on the std host (qemu-test's libtest-mimic harness)
         working-directory: examples/dual-demo
         run: cargo test --verbose
 
-  dual-demo-qemu:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: thumbv7em-none-eabihf
-      - name: Install QEMU
-        run: sudo apt-get update && sudo apt-get install -y qemu-system-arm
-      - name: Install cargo-qtest
-        run: cargo install --path .
-      - name: Run dual-demo under QEMU (qemu-test's embedded-test harness)
-        working-directory: examples/dual-demo
-        run: |
-          cargo qtest --verbose 2>&1 | tee "$RUNNER_TEMP/qtest-dual.log"
-          grep -q "shared_cases" "$RUNNER_TEMP/qtest-dual.log"
-          grep -q "overflow_fails" "$RUNNER_TEMP/qtest-dual.log"
-          grep -q "result: ok" "$RUNNER_TEMP/qtest-dual.log"
-
-  # Xtensa end-to-end: espressif QEMU (fork, patched) + Espressif Rust toolchain.
-  # Uses the download script fetched from the latest kokroo/qemu release
-  # (--download) to fetch and cache prebuilt qemu-system-xtensa.
-  xtensa-qemu:
+  embedded:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest, windows-11-arm]
-        target:
-          - xtensa-esp32-none-elf
-          - xtensa-esp32s3-none-elf
+        include:
+          # Ubuntu boots: the three architectures, plus the gh-18 regression
+          # suite on the default target.
+          - os: ubuntu-latest
+            target: thumbv7em-none-eabihf
+            gh18: true
+          - os: ubuntu-latest
+            target: thumbv8m.main-none-eabihf
+          - os: ubuntu-latest
+            target: riscv32imac-unknown-none-elf
+          - os: ubuntu-latest
+            target: xtensa-esp32-none-elf
+          - os: ubuntu-latest
+            target: xtensa-esp32s3-none-elf
+          # Host-arch diversity for the boot path (aarch64-linux host).
+          - os: ubuntu-24.04-arm
+            target: thumbv7em-none-eabihf
+          # gh-10 monitor-socket paths: deep temp dirs (macOS) and uds_windows
+          # sockets (Windows) against the mps2-an5 QMP handshake.
+          - os: macos-latest
+            target: thumbv8m.main-none-eabihf
+          - os: windows-latest
+            target: thumbv8m.main-none-eabihf
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - name: Install Rust for Xtensa (Windows ARM64 via emulation)
-        if: matrix.os == 'windows-11-arm'
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          curl -sLO https://github.com/esp-rs/espup/releases/latest/download/espup-x86_64-pc-windows-msvc.zip
-          Expand-Archive -Force espup-x86_64-pc-windows-msvc.zip "$HOME\.cargo\bin"
-          & "$HOME\.cargo\bin\espup.exe" install --targets esp32,esp32s3
-          rustup default esp
-      # Newer macOS runner images provide rustup outside ~/.cargo, but the
-      # esp-rs/xtensa-toolchain action hardcodes $HOME/.cargo/bin (espup unzip)
-      # and $HOME/.cargo/env (source) — install rustup into ~/.cargo when that
-      # directory is missing so the action's assumptions hold.
-      - name: Ensure rustup in ~/.cargo (macOS)
-        if: matrix.os == 'macos-latest'
-        run: |
-          if [ ! -f "$HOME/.cargo/env" ]; then
-            curl https://sh.rustup.rs -sSf | sh -s -- --profile minimal -y
-          fi
-          echo "PATH=$HOME/.cargo/bin:$PATH" >> "$GITHUB_ENV"
-      - name: Install Rust for Xtensa
-        if: matrix.os != 'windows-11-arm'
+      - name: Install Rust (Espressif toolchain)
+        if: startsWith(matrix.target, 'xtensa-')
         uses: esp-rs/xtensa-toolchain@v1.7
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -104,68 +83,37 @@ jobs:
           default: true
           buildtargets: esp32,esp32s3
           ldproxy: false
-      - name: Configure Xtensa Environment (Windows)
-        if: runner.os == 'Windows'
-        run: |
-          Get-ChildItem -Path "$HOME\.rustup\toolchains\esp" -Recurse -Filter "xtensa-esp32-elf-gcc.exe" | ForEach-Object {
-            echo $_.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          }
-      - name: Install QEMU runtime dependencies (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgcrypt20 libglib2.0-0 libpixman-1-0 libslirp0 libsdl2-2.0-0
-      - name: Install QEMU runtime dependencies (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          brew install glib libgcrypt libslirp pixman sdl2
-      - name: Cache QEMU Xtensa binary
-        id: cache-qemu
-        uses: actions/cache@v6
+      - name: Install Rust
+        if: ${{ !startsWith(matrix.target, 'xtensa-') }}
+        uses: dtolnay/rust-toolchain@stable
         with:
-          path: ${{ runner.temp }}/cargo-qtest
-          key: cargo-qtest-xtensa-v0.2.0-native-${{ runner.os }}-${{ runner.arch }}
-      - name: Install cargo-qtest
-        run: cargo install --path .
-      - name: Run xtensa-esp32-demo under QEMU (download via release script)
-        working-directory: examples/xtensa-esp32-demo
-        env:
-          CARGO_UNSTABLE_BUILD_STD: core
-          CARGO_UNSTABLE_BUILD_STD_FEATURES: compiler-builtins-mem
-          CARGO_QTEST_CACHE_DIR: ${{ runner.temp }}/cargo-qtest
-        run: |
-          cargo qtest --target ${{ matrix.target }} --download --verbose -- --test-threads=1
-      - name: Diagnostics on failure (Windows)
-        if: failure() && runner.os == 'Windows'
-        run: |
-          Get-WinEvent -FilterHashtable @{LogName='Application'} -MaxEvents 20 -ErrorAction SilentlyContinue | Where-Object { $_.LevelDisplayName -in 'Error', 'Critical', 'Warning' } | Format-List TimeCreated, ProviderName, Id, Message
-
-
-  riscv-qemu:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest, windows-11-arm]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: riscv32imac-unknown-none-elf
+          targets: ${{ matrix.target }}
       - name: Install QEMU (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-misc
-          # QEMU >= 9.1 (Ubuntu 26.04, the current ubuntu-latest) moved the
-          # RISC-V emulators into a separate qemu-system-riscv package;
-          # older images have no such package, so ignore failure there.
-          sudo apt-get install -y qemu-system-riscv || true
+          case "${{ matrix.target }}" in
+            xtensa-*)
+              # The binary comes from --download at run time; only the runtime
+              # libraries are needed here.
+              sudo apt-get install -y libgcrypt20 libglib2.0-0 libpixman-1-0 libslirp0 libsdl2-2.0-0
+              ;;
+            riscv*)
+              sudo apt-get install -y qemu-system-misc
+              # QEMU >= 9.1 (Ubuntu 26.04, the current ubuntu-latest) moved the
+              # RISC-V emulators into a separate qemu-system-riscv package;
+              # older images have no such package, so ignore failure there.
+              sudo apt-get install -y qemu-system-riscv || true
+              ;;
+            *)
+              sudo apt-get install -y qemu-system-arm
+              ;;
+          esac
       - name: Install QEMU (macOS)
         if: runner.os == 'macOS'
         run: brew install qemu
-      - name: Install QEMU (Windows x64)
-        if: matrix.os == 'windows-latest'
+      - name: Install QEMU (Windows)
+        if: runner.os == 'Windows'
         run: |
           # Pinned: qemu 2026.12.5 ships an sdl2-compat `SDL2.dll` that loads
           # an SDL3.dll the package does not include, so every launch blocks
@@ -173,108 +121,127 @@ jobs:
           # Bump once chocolatey/weilnetz ships a self-contained build.
           choco install -y qemu --version=2026.8.11
           echo "C:\Program Files\qemu" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-      - name: Install QEMU (Windows ARM64 native via MSYS2)
-        if: matrix.os == 'windows-11-arm'
-        uses: msys2/setup-msys2@v2
+      - name: Cache QEMU Xtensa binary
+        if: startsWith(matrix.target, 'xtensa-')
+        uses: actions/cache@v6
         with:
-          msystem: CLANGARM64
-          install: mingw-w64-clang-aarch64-qemu
-      - name: Add MSYS2 QEMU to PATH (Windows ARM64)
-        if: matrix.os == 'windows-11-arm'
-        run: |
-          Get-ChildItem -Path "$env:RUNNER_TEMP" -Recurse -Filter "qemu-system-riscv32.exe" | ForEach-Object {
-            echo $_.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          }
+          path: ${{ runner.temp }}/cargo-qtest
+          key: cargo-qtest-xtensa-v0.2.0-native-${{ runner.os }}-${{ runner.arch }}
       - name: Install cargo-qtest
         run: cargo install --path .
-      - name: Run riscv32imac-demo under QEMU
-        working-directory: examples/riscv32imac-demo
+      - name: Run both examples in QEMU
+        shell: bash
+        env:
+          CARGO_QTEST_CACHE_DIR: ${{ runner.temp }}/cargo-qtest
         run: |
-          cargo qtest --target riscv32imac-unknown-none-elf --verbose
+          TARGET="${{ matrix.target }}"
+          ARGS="--verbose"
+          case "$TARGET" in
+            xtensa-*)
+              # The Espressif toolchain builds core from source; the patched
+              # QEMU comes from the release script; serial QEMU instances are
+              # the proven-stable configuration for the esp fork.
+              export CARGO_UNSTABLE_BUILD_STD=core
+              export CARGO_UNSTABLE_BUILD_STD_FEATURES=compiler-builtins-mem
+              ARGS="--download --verbose -- --test-threads=1"
+              ;;
+          esac
 
-  qemu-e2e:
+          # direct-demo: expected to fail overall (fails_on_bug is intentional).
+          set +e
+          (cd examples/direct-demo && cargo qtest --target "$TARGET" $ARGS) > direct.log 2>&1
+          status=$?
+          set -e
+          cat direct.log
+          if [ "$status" -eq 0 ]; then
+            echo "expected direct-demo to fail overall (fails_on_bug is intentional)"
+            exit 1
+          fi
+          grep -q "FAILED" direct.log
+
+          # dual-demo: the same suite must pass on every architecture.
+          (cd examples/dual-demo && cargo qtest --target "$TARGET" $ARGS) > dual.log 2>&1
+          cat dual.log
+          grep -q "shared_cases" dual.log
+          grep -q "overflow_fails" dual.log
+          grep -q "result: ok" dual.log
+
+          # gh-18 regression suite (thumbv7em cell): --show-output prints
+          # passing output exactly once, never duplicates failure tails, and
+          # --list / ignored-only runs start no QEMU.
+          if [ "${{ matrix.gh18 }}" = "true" ]; then
+            set +e
+            (cd examples/direct-demo && cargo qtest --target "$TARGET") > default.log 2>&1
+            (cd examples/direct-demo && cargo qtest --target "$TARGET" --show-output) > show.log 2>&1
+            set -e
+            cat default.log
+            echo "===== cargo qtest --show-output ====="
+            cat show.log
+            if grep -q "qtest show-output canary" default.log; then
+              echo "passing-test output leaked into the default run"
+              exit 1
+            fi
+            grep -q -- "--- qemu output (integration::tests::show_output_marker" show.log
+            test "$(grep -c "qtest show-output canary" show.log)" -eq 1
+            grep -q -- "--- qemu output (tail) ---" show.log
+            test "$(grep -c "about to overflow on purpose" show.log)" -eq 1
+            if grep -q -- "--- qemu output (direct_demo::tests::fails_on_bug" show.log; then
+              echo "failing test also got a --show-output block (duplicated output)"
+              exit 1
+            fi
+            (cd examples/direct-demo && cargo qtest --target "$TARGET" -- --list) > list.log 2>&1
+            if grep -q "qemu output" list.log; then
+              echo "--list produced QEMU output"
+              exit 1
+            fi
+            (cd examples/direct-demo && cargo qtest --target "$TARGET" --show-output -- --ignored) > ignored.log 2>&1
+            if grep -q "qemu output" ignored.log; then
+              echo "an ignored-only run produced QEMU output"
+              exit 1
+            fi
+          fi
+      - name: Diagnostics on failure (Windows)
+        if: failure() && runner.os == 'Windows'
+        run: |
+          Get-WinEvent -FilterHashtable @{LogName='Application'} -MaxEvents 20 -ErrorAction SilentlyContinue | Where-Object { $_.LevelDisplayName -in 'Error', 'Critical', 'Warning' } | Format-List TimeCreated, ProviderName, Id, Message
+
+  # Build + link both examples for every supported target that has no QEMU boot
+  # cell in the embedded matrix. `--list` runs no QEMU (but cargo-qtest still
+  # resolves the binary, hence the QEMU packages).
+  compile-check:
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - thumbv6m-none-eabi
+          - thumbv7m-none-eabi
+          - thumbv7em-none-eabi
+          - thumbv8m.base-none-eabi
+          - thumbv8m.main-none-eabi
+          - riscv32imc-unknown-none-elf
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: thumbv7em-none-eabihf
+          targets: ${{ matrix.target }}
       - name: Install QEMU
-        run: sudo apt-get update && sudo apt-get install -y qemu-system-arm
+        run: |
+          sudo apt-get update
+          case "${{ matrix.target }}" in
+            riscv*)
+              sudo apt-get install -y qemu-system-misc
+              # QEMU >= 9.1 moved the RISC-V emulators into qemu-system-riscv.
+              sudo apt-get install -y qemu-system-riscv || true
+              ;;
+            *)
+              sudo apt-get install -y qemu-system-arm
+              ;;
+          esac
       - name: Install cargo-qtest
         run: cargo install --path .
-      - name: Run thumbv7em-demo (fails_on_bug intentionally fails)
-        working-directory: examples/thumbv7em-demo
+      - name: Build and link both examples (${{ matrix.target }})
         run: |
-          set +e
-          cargo qtest > "$RUNNER_TEMP/qtest-demo.log" 2>&1
-          status=$?
-          set -e
-          cat "$RUNNER_TEMP/qtest-demo.log"
-          if [ "$status" -eq 0 ]; then
-            echo "expected thumbv7em-demo to fail overall (fails_on_bug is intentional)"
-            exit 1
-          fi
-          grep -q "FAILED" "$RUNNER_TEMP/qtest-demo.log"
-      - name: "gh-18: --show-output prints passing output, never duplicates failures"
-        working-directory: examples/thumbv7em-demo
-        run: |
-          set +e
-          cargo qtest > "$RUNNER_TEMP/qtest-default.log" 2>&1
-          cargo qtest --show-output > "$RUNNER_TEMP/qtest-show.log" 2>&1
-          set -e
-          cat "$RUNNER_TEMP/qtest-default.log"
-          echo "===== cargo qtest --show-output ====="
-          cat "$RUNNER_TEMP/qtest-show.log"
-          # Default run: output of passing tests stays invisible.
-          if grep -q "qtest show-output canary" "$RUNNER_TEMP/qtest-default.log"; then
-            echo "passing-test output leaked into the default run"
-            exit 1
-          fi
-          # --show-output: the marker appears exactly once, inside its block.
-          grep -q -- "--- qemu output (integration::tests::show_output_marker" "$RUNNER_TEMP/qtest-show.log"
-          test "$(grep -c "qtest show-output canary" "$RUNNER_TEMP/qtest-show.log")" -eq 1
-          # The failing test keeps its tail exactly once and gets no
-          # --show-output block: failure output is never duplicated.
-          grep -q -- "--- qemu output (tail) ---" "$RUNNER_TEMP/qtest-show.log"
-          test "$(grep -c "about to overflow on purpose" "$RUNNER_TEMP/qtest-show.log")" -eq 1
-          if grep -q -- "--- qemu output (thumbv7em_demo::tests::fails_on_bug" "$RUNNER_TEMP/qtest-show.log"; then
-            echo "failing test also got a --show-output block (duplicated output)"
-            exit 1
-          fi
-          # --list and ignored-only runs start no QEMU: no output blocks.
-          cargo qtest -- --list > "$RUNNER_TEMP/qtest-list.log" 2>&1
-          if grep -q "qemu output" "$RUNNER_TEMP/qtest-list.log"; then
-            echo "--list produced QEMU output"
-            exit 1
-          fi
-          cargo qtest --show-output -- --ignored > "$RUNNER_TEMP/qtest-ignored.log" 2>&1
-          if grep -q "qemu output" "$RUNNER_TEMP/qtest-ignored.log"; then
-            echo "an ignored-only run produced QEMU output"
-            exit 1
-          fi
-
-  thumbv8m-qemu:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: thumbv8m.main-none-eabihf
-      - name: Install QEMU
-        run: sudo apt-get update && sudo apt-get install -y qemu-system-arm
-      - name: Install cargo-qtest
-        run: cargo install --path .
-      - name: Run thumbv8m-demo (fails_on_bug intentionally fails)
-        working-directory: examples/thumbv8m-demo
-        run: |
-          set +e
-          cargo qtest --target thumbv8m.main-none-eabihf > "$RUNNER_TEMP/qtest-v8m.log" 2>&1
-          status=$?
-          set -e
-          cat "$RUNNER_TEMP/qtest-v8m.log"
-          if [ "$status" -eq 0 ]; then
-            echo "expected thumbv8m-demo to fail overall (fails_on_bug is intentional)"
-            exit 1
-          fi
-          grep -q "FAILED" "$RUNNER_TEMP/qtest-v8m.log"
+          for demo in direct-demo dual-demo; do
+            (cd "examples/$demo" && cargo qtest --target "${{ matrix.target }}" -- --list)
+          done

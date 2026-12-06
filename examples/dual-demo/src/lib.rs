@@ -1,11 +1,12 @@
 //! Test cases and unit tests written once via `qemu-test`.
 //!
 //! `cargo test`  (std host)  -> the macro's libtest-mimic harness runs these.
-//! `cargo qtest` (QEMU/no_std) -> the macro's embedded-test harness runs these.
+//! `cargo qtest` (QEMU/no_std) -> the macro's embedded-test harness runs these
+//! on Cortex-M, RISC-V and Xtensa targets alike.
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
-#[cfg(target_os = "none")]
-use cortex_m_rt as _;
+// No `use cortex_m_rt as _;` needed here: `#[qemu_test::tests]` force-links
+// the firmware runtime for bare-metal targets through the facade.
 
 /// Test cases shared by both harnesses: (a, b, expected a + b).
 pub const CASES: &[(i32, i32, i32)] = &[(1, 2, 3), (20, 22, 42), (-5, 5, 0)];
