@@ -302,7 +302,7 @@ fn run_probe(binary: &Path, machine: &str, elf: &Path, timeout: Duration) -> Res
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = spawn_with_retry(&mut cmd, binary)
+    let mut child = spawn_with_retry(&mut cmd)
         .with_context(|| format!("failed to spawn `{}`", binary.display()))?;
     let stdout = child.stdout.take().context("stdout is piped")?;
     let stderr = child.stderr.take().context("stderr is piped")?;
@@ -367,7 +367,7 @@ fn is_etxtbsy(e: &std::io::Error) -> bool {
 /// The condition resolves itself as soon as the writer closes the file, so a
 /// short bounded retry turns a spurious failure into a success; any other
 /// error (and a busy file that never goes away) propagates immediately.
-fn spawn_with_retry(cmd: &mut Command, binary: &Path) -> std::io::Result<std::process::Child> {
+fn spawn_with_retry(cmd: &mut Command) -> std::io::Result<std::process::Child> {
     const ATTEMPTS: u32 = 20;
     const BACKOFF: Duration = Duration::from_millis(50);
     let mut attempts = 0;
