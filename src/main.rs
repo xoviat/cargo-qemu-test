@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use cargo_qemu_test::cli::{self, Cli};
-use cargo_qemu_test::{compiler, defmt, elf, qemu};
+use cargo_qemu_test::{compiler, elf, qemu};
 use clap::Parser;
 
 fn main() -> Result<()> {
@@ -71,18 +71,12 @@ fn main() -> Result<()> {
             skipped_binaries.push(artifact);
             continue;
         };
-        let defmt_info = defmt::resolve(&args, &artifact.executable)?;
         if args.verbose || artifacts.len() > 1 {
             eprintln!(
-                "qtest: {}: {} test(s) in `{}`{}",
+                "qtest: {}: {} test(s) in `{}`",
                 artifact.target_name,
                 tests.len(),
-                artifact.executable.display(),
-                if defmt_info.is_some() {
-                    " (defmt output will be decoded on failure)"
-                } else {
-                    ""
-                }
+                artifact.executable.display()
             );
         }
         for test in tests {
@@ -91,8 +85,7 @@ fn main() -> Result<()> {
             let closure = {
                 let opts = qemu_opts.clone();
                 let kernel = artifact.executable.clone();
-                let defmt_info = defmt_info.clone();
-                move || qemu::run_one_test(&opts, &kernel, &test, defmt_info.as_ref())
+                move || qemu::run_one_test(&opts, &kernel, &test)
             };
             trials.push(libtest_mimic::Trial::test(name, closure).with_ignored_flag(ignored));
         }
