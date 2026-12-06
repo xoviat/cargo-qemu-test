@@ -42,21 +42,39 @@ jobs:
         working-directory: examples/dual-demo
         run: cargo test --verbose
 
+  # The dual-demo suite is target-agnostic: one #[qemu_test::tests] module on
+  # the std host and under QEMU on Cortex-M and RISC-V here; the Xtensa leg
+  # runs in xtensa-qemu below, which owns the Espressif toolchain and patched
+  # QEMU.
   dual-demo-qemu:
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [thumbv7em-none-eabihf, riscv32imac-unknown-none-elf]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: thumbv7em-none-eabihf
-      - name: Install QEMU
-        run: sudo apt-get update && sudo apt-get install -y qemu-system-arm
+          targets: ${{ matrix.target }}
+      - name: Install QEMU (Linux)
+        run: |
+          sudo apt-get update
+          if [ "${{ matrix.target }}" = "riscv32imac-unknown-none-elf" ]; then
+            sudo apt-get install -y qemu-system-misc
+            # QEMU >= 9.1 (Ubuntu 26.04, the current ubuntu-latest) moved the
+            # RISC-V emulators into a separate qemu-system-riscv package;
+            # older images have no such package, so ignore failure there.
+            sudo apt-get install -y qemu-system-riscv || true
+          else
+            sudo apt-get install -y qemu-system-arm
+          fi
       - name: Install cargo-qtest
         run: cargo install --path .
-      - name: Run dual-demo under QEMU (qemu-test's embedded-test harness)
+      - name: Run dual-demo under QEMU (${{ matrix.target }})
         working-directory: examples/dual-demo
         run: |
-          cargo qtest --verbose 2>&1 | tee "$RUNNER_TEMP/qtest-dual.log"
+          cargo qtest --target ${{ matrix.target }} --verbose 2>&1 | tee "$RUNNER_TEMP/qtest-dual.log"
           grep -q "shared_cases" "$RUNNER_TEMP/qtest-dual.log"
           grep -q "overflow_fails" "$RUNNER_TEMP/qtest-dual.log"
           grep -q "result: ok" "$RUNNER_TEMP/qtest-dual.log"
@@ -135,6 +153,21 @@ jobs:
           CARGO_QTEST_CACHE_DIR: ${{ runner.temp }}/cargo-qtest
         run: |
           cargo qtest --target ${{ matrix.target }} --download --verbose -- --test-threads=1
+      # Same suite as dual-demo-host/dual-demo-qemu, on the third architecture:
+      # one #[qemu_test::tests] module under the Espressif toolchain + patched
+      # QEMU as well.
+      - name: Run dual-demo under QEMU (xtensa leg)
+        if: matrix.target == 'xtensa-esp32-none-elf'
+        working-directory: examples/dual-demo
+        env:
+          CARGO_UNSTABLE_BUILD_STD: core
+          CARGO_UNSTABLE_BUILD_STD_FEATURES: compiler-builtins-mem
+          CARGO_QTEST_CACHE_DIR: ${{ runner.temp }}/cargo-qtest
+        run: |
+          cargo qtest --target ${{ matrix.target }} --download --verbose -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/qtest-dual-xtensa.log"
+          grep -q "shared_cases" "$RUNNER_TEMP/qtest-dual-xtensa.log"
+          grep -q "overflow_fails" "$RUNNER_TEMP/qtest-dual-xtensa.log"
+          grep -q "result: ok" "$RUNNER_TEMP/qtest-dual-xtensa.log"
       - name: Diagnostics on failure (Windows)
         if: failure() && runner.os == 'Windows'
         run: |

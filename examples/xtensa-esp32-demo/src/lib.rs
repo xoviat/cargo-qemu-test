@@ -7,8 +7,8 @@
 //! (QEMU must be espressif's fork with docs/patches/0001 applied.)
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
-#[cfg(target_os = "none")]
-use xtensa_lx_rt as _;
+// No `use xtensa_lx_rt as _;` needed here: `#[qemu_test::tests]` force-links
+// the firmware runtime for bare-metal targets through the facade.
 
 /// Test cases shared by both harnesses: (a, b, expected a + b).
 pub const CASES: &[(i32, i32, i32)] = &[(1, 2, 3), (20, 22, 42), (-5, 5, 0)];

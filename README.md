@@ -89,7 +89,7 @@ $ sudo apt install qemu-system-arm
 | Example | Target(s) | Demonstrates |
 |---|---|---|
 | `examples/thumbv7em-demo` | `thumbv7em-none-eabihf` | classic Cortex-M setup; prints from tests via `semihosting::println!`; `fails_on_bug` intentionally fails |
-| `examples/dual-demo` | host **and** `thumbv7em-none-eabihf` | the `qemu-test` macro: one `#[qemu_test::tests]` module run by both `cargo test` (std host) and `cargo qtest` (no_std, QEMU) |
+| `examples/dual-demo` | host **and** `thumbv7em-none-eabihf` / `riscv32imac-unknown-none-elf` / `xtensa-esp32-none-elf` | the `qemu-test` macro: one `#[qemu_test::tests]` module run by `cargo test` (std host) and `cargo qtest` (no_std, QEMU) on three architectures |
 | `examples/xtensa-esp32-demo` | `xtensa-esp32-none-elf` | same pattern for Xtensa/ESP32: needs the Espressif Rust toolchain and the patched espressif QEMU fork (`docs/building-esp-qemu.md`) |
 | `examples/riscv32imac-demo` | `riscv32imac-unknown-none-elf` | hand-rolled `_start`, no runtime crates; direct `qemu-system-riscv32 -bios none` boot |
 
@@ -301,12 +301,14 @@ mod tests {
   can't be portable (e.g. poking registers vs. using `std::fs`).
 
 The only setup left to you is the part Cargo enforces: `harness = false` on the
-`[lib]`/`[[test]]` targets (the harness is chosen per target, not per platform) and the
-firmware runtime as a target-gated regular dependency (cortex-m-rt must be a regular,
-not dev, dependency because the lib itself uses it when compiled as a dependency of the
-test targets). Everything harness-related — including the target-gated
-`embedded-test`/`libtest-mimic` dependencies — lives behind the `qemu-test` facade, and
-the facade pins the libtest-mimic version to the one `cargo-qtest` uses.
+`[lib]`/`[[test]]` targets (the harness is chosen per target, not per platform) and,
+if your own code calls into it, the firmware runtime as a target-gated regular
+dependency. Everything harness-related lives behind the `qemu-test` facade: the
+target-gated `embedded-test`/`libtest-mimic` dependencies (pinned to the versions
+`cargo-qtest` uses), the force-link of the firmware runtime for the target
+(`cortex-m`/`cortex-m-rt` on Cortex-M, `xtensa-lx-rt` on Xtensa) and even
+cargo-qtest's riscv32 `_start` stub — test files carry no `use cortex_m_rt as _;`
+or startup-asm boilerplate.
 
 Rules: one `#[qemu_test::tests]` module per test crate (each generates the host
 `main` — nest plain `mod`s inside it to organize); in `src/lib.rs` gate the module with

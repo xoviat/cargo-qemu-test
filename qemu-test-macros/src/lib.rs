@@ -16,6 +16,14 @@
 //!
 //! Because the twins are gated by `cfg(target_os = "none")` rather than chosen at
 //! macro-expansion time, the macro never needs to know the compilation target.
+//!
+//! The expansion also carries the bare-metal runtime boilerplate, so test files
+//! need none of it: `use ::qemu_test::cortex_m as _;` /
+//! `cortex_m_rt as _;` force-links the firmware runtime on Cortex-M targets
+//! (`xtensa_lx_rt as _;` on Xtensa), and on `riscv32` the expansion provides
+//! cargo-qtest's `_start` startup stub (its generated linker script defines
+//! `_stack_top` and expects `ENTRY(_start)`). All of it is
+//! `cfg(target_os = "none")`-gated and never appears on the std host.
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
@@ -461,6 +469,37 @@ fn expand(input: ItemMod) -> Result<TokenStream2> {
     }
 
     Ok(quote! {
+        // Bare-metal runtime force-links: pull the target's firmware runtime
+        // into the test binary (vector table / reset handler) and, on riscv32,
+        // provide cargo-qtest's `_start` — its generated linker script defines
+        // `_stack_top` and expects `ENTRY(_start)`. Test files need no
+        // `use ... as _;` boilerplate or startup asm of their own.
+        #[cfg(all(target_os = "none", target_arch = "arm"))]
+        #[allow(unused_imports)]
+        use ::qemu_test::cortex_m as _;
+
+        #[cfg(all(target_os = "none", target_arch = "arm"))]
+        #[allow(unused_imports)]
+        use ::qemu_test::cortex_m_rt as _;
+
+        #[cfg(all(target_os = "none", target_arch = "xtensa"))]
+        #[allow(unused_imports)]
+        use ::qemu_test::xtensa_lx_rt as _;
+
+        #[cfg(all(target_os = "none", target_arch = "riscv32"))]
+        core::arch::global_asm!(r#"
+    .section .text._start, "ax", @progbits
+    .globl _start
+    .align 2
+_start:
+    .option push
+    .option norelax
+    la sp, _stack_top
+    .option pop
+    call main
+1:  j 1b
+"#);
+
         /// Import alias: embedded-test's macro expansion references the
         /// `embedded_test` crate by relative path; this binds that name to the
         /// `qemu-test` facade (which re-exports embedded-test), so test crates
@@ -671,6 +710,46 @@ mod tests {
         let err_arm = out.find("Err (e)").unwrap();
         let payload_arm = out.find("Err (payload)").unwrap();
         assert!(err_arm < payload_arm, "{out}");
+    }
+
+    #[test]
+    fn emits_bare_metal_runtime_force_links() {
+        let out = expand_str(quote! {
+            mod tests {
+                #[test]
+                fn t() {}
+            }
+        });
+        // Cortex-M: force-link imports routed through the facade, arch-gated.
+        assert!(out.contains("use :: qemu_test :: cortex_m as _"), "{out}");
+        assert!(
+            out.contains("use :: qemu_test :: cortex_m_rt as _"),
+            "{out}"
+        );
+        assert!(out.contains("target_arch = \"arm\""), "{out}");
+        // Xtensa runtime.
+        assert!(
+            out.contains("use :: qemu_test :: xtensa_lx_rt as _"),
+            "{out}"
+        );
+        assert!(out.contains("target_arch = \"xtensa\""), "{out}");
+        // Never emitted on the std host.
+        assert!(out.contains("cfg (all (target_os = \"none\""), "{out}");
+    }
+
+    #[test]
+    fn emits_riscv32_start_stub() {
+        let out = expand_str(quote! {
+            mod tests {
+                #[test]
+                fn t() {}
+            }
+        });
+        assert!(out.contains("global_asm"), "{out}");
+        assert!(out.contains("target_arch = \"riscv32\""), "{out}");
+        // The stub matches cargo-qtest's generated riscv link script.
+        assert!(out.contains("_stack_top"), "{out}");
+        assert!(out.contains("call main"), "{out}");
     }
 
     #[test]

@@ -21,6 +21,15 @@ embedded-test = "0.7"
 
 [target.'cfg(all(target_os = "none", target_arch = "xtensa"))'.dependencies]
 embedded-test = { version = "0.7", features = ["xtensa-semihosting"] }
+xtensa-lx-rt = "0.23"
+
+# Firmware runtimes force-linked by the `#[qemu_test::tests]` expansion: the
+# macro emits `use ::qemu_test::cortex_m as _;` (etc.) gated to the target
+# architecture, so test crates need neither the `use ... as _;` boilerplate
+# nor a direct runtime dependency of their own.
+[target.'cfg(all(target_os = "none", target_arch = "arm"))'.dependencies]
+cortex-m = "0.7"
+cortex-m-rt = "0.7"
 
 [target.'cfg(not(target_os = "none"))'.dependencies]
 libtest-mimic = "0.8"
