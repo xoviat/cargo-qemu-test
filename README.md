@@ -67,16 +67,13 @@ the first run pays for the probe.
 4. Results are reported through [`libtest-mimic`](https://crates.io/crates/libtest-mimic),
    so filters, `--ignored`/`--include-ignored`, `--test-threads`, `--format json`, `--list`
    and friends behave like normal `cargo test`.
-5. When a test fails and the ELF contains a `.defmt` section (firmware logs with
-   defmt over the semihosting console, e.g. via `defmt-semihosting`), the captured
-   output is decoded with [`defmt-decoder`](https://crates.io/crates/defmt-decoder)
-   into readable log lines; plain-text output passes through untouched. Use
-   `--defmt`/`--no-defmt` to force or disable this per run.
-6. `cargo qtest --show-output` (alias `--nocapture`) also prints the full captured
-   console output of *passing* tests, decoded through the same plain-text/defmt
-   path and framed with the test name so parallel runs stay readable. Failing
-   tests keep showing only the output tail embedded in their message — never
-   twice.
+5. When a test fails, the tail of the captured QEMU console output is shown with
+   the failure message. `cargo qtest --show-output` (alias `--nocapture`) also
+   prints the full captured output of *passing* tests, framed with the test name
+   so parallel runs stay readable — failing tests keep showing only their tail,
+   so output is never printed twice. Print from your tests with the
+   [`semihosting`](https://crates.io/crates/semihosting) crate (see
+   [Printing from tests](#printing-from-tests)).
 
 ## Installation
 
@@ -91,8 +88,7 @@ $ sudo apt install qemu-system-arm
 
 | Example | Target(s) | Demonstrates |
 |---|---|---|
-| `examples/thumbv7em-demo` | `thumbv7em-none-eabihf` | classic Cortex-M setup; `fails_on_bug` intentionally fails |
-| `examples/defmt-demo` | `thumbv7em-none-eabihf` | defmt logs over the semihosting console, decoded on failure |
+| `examples/thumbv7em-demo` | `thumbv7em-none-eabihf` | classic Cortex-M setup; prints from tests via `semihosting::println!`; `fails_on_bug` intentionally fails |
 | `examples/dual-demo` | host **and** `thumbv7em-none-eabihf` | the `qemu-test` macro: one `#[qemu_test::tests]` module run by both `cargo test` (std host) and `cargo qtest` (no_std, QEMU) |
 | `examples/xtensa-esp32-demo` | `xtensa-esp32-none-elf` | same pattern for Xtensa/ESP32: needs the Espressif Rust toolchain and the patched espressif QEMU fork (`docs/building-esp-qemu.md`) |
 | `examples/riscv32imac-demo` | `riscv32imac-unknown-none-elf` | hand-rolled `_start`, no runtime crates; direct `qemu-system-riscv32 -bios none` boot |
@@ -201,7 +197,6 @@ artifacts).
 | `--qemu-arg <ARG>` | raw extra argument passed to QEMU (repeatable) |
 | `--timeout <SEC>` | per-test kill timeout (default 60) |
 | `--show-output` / `--nocapture` | also print the full captured QEMU/semihosting output of passing tests (failures keep showing their tail, never twice) |
-| `--defmt` / `--no-defmt` | force (or disable) defmt decoding of failed-test output; default: auto-detect from the ELF's `.defmt` section |
 | `--verbose` | print each QEMU command line |
 
 Built-in target defaults:
@@ -214,6 +209,27 @@ Built-in target defaults:
 | `aarch64-unknown-none*` | `qemu-system-aarch64` | `virt` | `cortex-a53` |
 | `riscv32imac/…` | `qemu-system-riscv32` | `virt` | — |
 | `riscv64gc/…` | `qemu-system-riscv64` | `virt` | — |
+
+## Printing from tests
+
+There is no RTT/ITM under QEMU, and `cargo-qtest` does not decode defmt frames —
+print from your tests with the [`semihosting`](https://crates.io/crates/semihosting)
+crate instead:
+
+```toml
+[dependencies]
+semihosting = { version = "0.1", features = ["stdio"] }  # `stdio` gates println!
+```
+
+```rust
+semihosting::println!("sensor reading: {value}");
+```
+
+QEMU forwards the writes to the console; `cargo qtest` captures them and shows
+them in the failure tail, or in full for passing tests with `--show-output`.
+`embedded-test` already pulls `semihosting` in, but *without* the `stdio`
+feature — declaring it as your own dependency just unifies the feature on the
+same crate version. Working example: `examples/thumbv7em-demo`.
 
 ## Troubleshooting
 
@@ -232,29 +248,6 @@ Built-in target defaults:
 * **`cargo qtest` says "not an embedded-test binary"** — that test target lacks the
   `EMBEDDED_TEST_VERSION` symbol; did you set `harness = false` and use
   `#[embedded_test::tests]`?
-* **defmt logs** — probe-based transports (RTT, ITM) don't work under QEMU, but
-  `defmt-semihosting` does: its encoded frames arrive on the semihosting console
-  and `cargo qtest` decodes them with `defmt-decoder` whenever a test fails
-  (auto-detected from the ELF's `.defmt` section; `--defmt`/`--no-defmt` to force).
-  Plain-text output still passes through as-is. See `examples/defmt-demo`.
-
-  Firmware requirements for decoding (all demonstrated in `examples/defmt-demo`):
-
-  - a timestamp provider (`defmt::timestamp!("{=u64:us}", expr)`) — defmt
-    requires exactly one per binary, else the link fails with an undefined
-    `_defmt_timestamp`;
-  - a `critical-section` backend (on single-core Cortex-M: `cortex-m` with the
-    `critical-section-single-core` feature, referenced via `use cortex_m as _;`)
-    — required by `defmt-semihosting`'s encoder;
-  - a linker script with `KEEP(*(.defmt .defmt.*))` in a `.defmt` output
-    section (see `examples/defmt-demo/defmt.x`). defmt-macros emits one input
-    section per interned string (`.defmt.<tag>.<json>`, 1 byte each); without
-    the merge+keep, rust-lld's `--gc-sections` drops them or leaves orphans
-    that don't match the decoder's exact `.defmt` section lookup, yielding
-    "defmt version found, but no `.defmt` section";
-  - exactly one defmt major in the graph — e.g. don't pair `defmt = "0.3"` with
-    `defmt-semihosting 0.3.0` (which depends on defmt `1.x`): two defmt
-    versions in one image is rejected with "multiple defmt versions in use".
 
 ## One suite, two harnesses: `qemu-test` (`examples/dual-demo`)
 
@@ -296,7 +289,7 @@ mod tests {
 
 * On `no_std` targets the module is passed through **verbatim** to
   `#[embedded_test::tests]`, so `cargo qtest` discovers and runs it exactly as before
-  (fresh device boot per test, semihosting exit codes, defmt decoding — all unchanged).
+  (fresh device boot per test, semihosting exit codes — all unchanged).
 * On std hosts the same functions become `pub(crate)` items driven by a generated
   libtest-mimic `main`, so plain `cargo test` gives genuine libtest-style output —
   with the same trial names (`tests::shared_cases`) and the same `--ignored`,

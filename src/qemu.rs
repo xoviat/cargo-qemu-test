@@ -10,7 +10,6 @@ use anyhow::Result;
 use libtest_mimic::Failed;
 use serde_json::Value;
 
-use crate::defmt::DefmtInfo;
 use crate::elf::EmbeddedTest;
 
 /// QEMU defaults for a target triple.
@@ -482,7 +481,6 @@ pub fn run_test_in_qemu(
     opts: &QemuOptions,
     kernel: &Path,
     entrypoint: u64,
-    defmt: Option<&DefmtInfo>,
 ) -> (Result<(), Failed>, Vec<u8>) {
     if opts.machine.starts_with("mps2-an5") {
         let ver = qemu_version(&opts.binary).unwrap_or((0, 0));
@@ -619,7 +617,7 @@ pub fn run_test_in_qemu(
                 return (
                     Err(Failed::from(format!(
                         "monitor handshake failed: {msg}{}",
-                        output_report(&output, defmt)
+                        output_report(&output)
                     ))),
                     output,
                 );
@@ -645,7 +643,7 @@ pub fn run_test_in_qemu(
                                 Err(Failed::from(format!(
                                     "timed out after {}s (adjust with --timeout){}",
                                     opts.timeout.as_secs(),
-                                    output_report(&output, defmt)
+                                    output_report(&output)
                                 ))),
                                 output,
                             );
@@ -674,7 +672,7 @@ pub fn run_test_in_qemu(
         Some(code) => (
             Err(Failed::from(format!(
                 "firmware exited with status {code}{}",
-                output_report(&output, defmt)
+                output_report(&output)
             ))),
             output,
         ),
@@ -687,32 +685,15 @@ pub fn run_test_in_qemu(
     }
 }
 
-/// Decode captured console output into printable lines: decoded defmt log
-/// lines when the firmware uses defmt (the bytes on the semihosting console
-/// are encoded frames), otherwise the raw text as-is. Shared by the failure
-/// tail ([`output_report`]) and `--show-output` ([`render_show_output`]).
-fn decode_lines(output: &[u8], defmt: Option<&DefmtInfo>) -> Vec<String> {
-    match defmt {
-        Some(info) => info.decode_output(output),
-        None => String::from_utf8_lossy(output)
-            .lines()
-            .map(str::to_owned)
-            .collect(),
-    }
-}
-
-/// Render the captured QEMU output shown when a test fails: decoded defmt log
-/// lines when the firmware uses defmt, otherwise the raw text tail.
-fn output_report(output: &[u8], defmt: Option<&DefmtInfo>) -> String {
+/// Render the captured QEMU output shown when a test fails: the raw text tail.
+fn output_report(output: &[u8]) -> String {
     const MAX_LINES: usize = 20;
     const MAX_BYTES: usize = 4000;
-    // Defmt frames must not be cut mid-stream, so they decode over the whole
-    // buffer; plain text only needs the tail.
-    let window = match defmt {
-        Some(_) => output,
-        None => &output[output.len().saturating_sub(MAX_BYTES)..],
-    };
-    let lines = decode_lines(window, defmt);
+    let start = output.len().saturating_sub(MAX_BYTES);
+    let lines: Vec<String> = String::from_utf8_lossy(&output[start..])
+        .lines()
+        .map(str::to_owned)
+        .collect();
     let tail = if lines.len() > MAX_LINES {
         &lines[lines.len() - MAX_LINES..]
     } else {
@@ -737,29 +718,23 @@ fn output_report(output: &[u8], defmt: Option<&DefmtInfo>) -> String {
 static SHOW_OUTPUT_LOCK: Mutex<()> = Mutex::new(());
 
 /// Render the full captured output of a passing test for `--show-output`:
-/// every line (no tail truncation), decoded through the same plain-text/defmt
-/// path as [`output_report`], framed with the test name so parallel blocks
-/// stay attributable.
-fn render_show_output(name: &str, output: &[u8], defmt: Option<&DefmtInfo>) -> String {
-    let lines = decode_lines(output, defmt);
+/// every line (no tail truncation), framed with the test name so parallel
+/// blocks stay attributable.
+fn render_show_output(name: &str, output: &[u8]) -> String {
+    let text = String::from_utf8_lossy(output);
     format!(
         "--- qemu output ({name}) ---\n{}\n--- end ---",
-        lines.join("\n")
+        text.lines().collect::<Vec<_>>().join("\n")
     )
 }
 
 /// Write one complete `--show-output` block to `out`: render first, then
 /// write it in a single critical section guarded by [`SHOW_OUTPUT_LOCK`].
-fn write_show_output_block(
-    out: &mut impl Write,
-    name: &str,
-    output: &[u8],
-    defmt: Option<&DefmtInfo>,
-) {
+fn write_show_output_block(out: &mut impl Write, name: &str, output: &[u8]) {
     if output.is_empty() {
         return;
     }
-    let block = render_show_output(name, output, defmt);
+    let block = render_show_output(name, output);
     let _guard = SHOW_OUTPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _ = out.write_all(block.as_bytes());
     // Trailing newline: the next libtest result line starts on its own line.
@@ -769,9 +744,9 @@ fn write_show_output_block(
 
 /// Print the full captured output of one passing test (`--show-output`).
 /// Nothing is printed when the guest produced no output at all.
-fn emit_show_output(name: &str, output: &[u8], defmt: Option<&DefmtInfo>) {
+fn emit_show_output(name: &str, output: &[u8]) {
     let stdout = io::stdout();
-    write_show_output_block(&mut stdout.lock(), name, output, defmt);
+    write_show_output_block(&mut stdout.lock(), name, output);
 }
 
 /// Whether `--show-output` should print this run's full captured output.
@@ -796,11 +771,10 @@ pub fn run_one_test(
     opts: &QemuOptions,
     kernel: &Path,
     test: &EmbeddedTest,
-    defmt: Option<&DefmtInfo>,
 ) -> Result<(), libtest_mimic::Failed> {
-    let (outcome, output) = run_test_in_qemu(opts, kernel, test.entrypoint, defmt);
+    let (outcome, output) = run_test_in_qemu(opts, kernel, test.entrypoint);
     if opts.show_output && should_show_output(&outcome, test.should_panic) {
-        emit_show_output(&test.name, &output, defmt);
+        emit_show_output(&test.name, &output);
     }
     if test.should_panic {
         match outcome {
@@ -965,7 +939,7 @@ mod tests {
     #[test]
     fn show_output_renders_full_output_while_the_failure_tail_stays_capped() {
         let output: String = (0..50).map(|i| format!("line {i}\n")).collect();
-        let block = render_show_output("tests::quiet", output.as_bytes(), None);
+        let block = render_show_output("tests::quiet", output.as_bytes());
         assert!(
             block.starts_with("--- qemu output (tests::quiet) ---"),
             "{block}"
@@ -975,24 +949,9 @@ mod tests {
         assert!(block.contains("line 49"), "{block}");
 
         // The failure tail keeps its 20-line cap: default behavior unchanged.
-        let tail = output_report(output.as_bytes(), None);
+        let tail = output_report(output.as_bytes());
         assert!(!tail.contains("line 0"), "tail must stay capped: {tail}");
         assert!(tail.contains("line 49"), "{tail}");
-    }
-
-    #[test]
-    fn show_output_decodes_defmt_for_passing_tests() {
-        use crate::defmt::fixtures::{frame, synthetic_table};
-        let info = synthetic_table();
-        let mut bytes = frame(2, &[7]); // INFO  qtest canary 7
-        bytes.extend_from_slice(b"plain semihosting line\n");
-        let block = render_show_output("passing", &bytes, Some(&info));
-        assert!(block.contains("qtest canary 7"), "{block}");
-        assert!(block.contains("plain semihosting line"), "{block}");
-        assert!(
-            block.starts_with("--- qemu output (passing) ---"),
-            "{block}"
-        );
     }
 
     #[test]
@@ -1013,7 +972,7 @@ mod tests {
     #[test]
     fn show_output_prints_nothing_when_the_guest_said_nothing() {
         let mut buf = Vec::new();
-        write_show_output_block(&mut buf, "quiet", b"", None);
+        write_show_output_block(&mut buf, "quiet", b"");
         assert!(buf.is_empty(), "{}", String::from_utf8_lossy(&buf));
     }
 
@@ -1048,7 +1007,6 @@ mod tests {
                             &mut out,
                             &format!("test_{t}"),
                             format!("payload {t}\n").as_bytes(),
-                            None,
                         );
                     }
                 })
