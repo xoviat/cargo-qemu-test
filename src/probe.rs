@@ -302,8 +302,7 @@ fn run_probe(binary: &Path, machine: &str, elf: &Path, timeout: Duration) -> Res
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = cmd
-        .spawn()
+    let mut child = spawn_with_retry(&mut cmd, binary)
         .with_context(|| format!("failed to spawn `{}`", binary.display()))?;
     let stdout = child.stdout.take().context("stdout is piped")?;
     let stderr = child.stderr.take().context("stderr is piped")?;
@@ -345,6 +344,43 @@ fn read_all<R: Read>(mut src: R) -> Vec<u8> {
     let mut buf = Vec::new();
     let _ = src.read_to_end(&mut buf);
     buf
+}
+
+/// `ETXTBSY` ("text file busy"): the executable is open for writing somewhere
+/// else — a package manager upgrading QEMU mid-probe, or a just-written
+/// stand-in in the unit tests. The number is the same on every supported Unix
+/// (Linux, macOS); Windows has no such meaning for `raw_os_error`.
+fn is_etxtbsy(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        e.raw_os_error() == Some(26)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = e;
+        false
+    }
+}
+
+/// Spawn `cmd`, waiting out a transient `ETXTBSY` on the executable.
+///
+/// The condition resolves itself as soon as the writer closes the file, so a
+/// short bounded retry turns a spurious failure into a success; any other
+/// error (and a busy file that never goes away) propagates immediately.
+fn spawn_with_retry(cmd: &mut Command, binary: &Path) -> std::io::Result<std::process::Child> {
+    const ATTEMPTS: u32 = 20;
+    const BACKOFF: Duration = Duration::from_millis(50);
+    let mut attempts = 0;
+    loop {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(e) if is_etxtbsy(&e) && attempts < ATTEMPTS => {
+                attempts += 1;
+                std::thread::sleep(BACKOFF);
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Path of the cached verdict file, keyed by the binary's identity (path,
@@ -565,5 +601,30 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("failed to spawn"), "{err:#}");
+    }
+
+    /// Deterministic `ETXTBSY`: a script that another handle has open for
+    /// writing cannot be exec'd. While the writer holds the file every retry
+    /// fails (so the call errors out after the bounded budget); once the
+    /// writer is gone the next spawn succeeds — the transient condition the
+    /// CI runner hit in `rejects_qemu_exiting_with_other_code`.
+    #[cfg(unix)]
+    #[test]
+    fn spawn_waits_out_a_binary_held_open_for_write() {
+        let dir = scratch("busy");
+        let fake = fake_qemu(&dir, "qemu-busy", "exit 42");
+        let elf = dir.join("dummy.elf");
+        std::fs::write(&elf, b"\0").unwrap();
+
+        let writer = std::fs::OpenOptions::new().write(true).open(&fake).unwrap();
+        let busy = run_probe(&fake, "esp32", &elf, Duration::from_secs(5));
+        assert!(
+            busy.is_err(),
+            "spawn must fail while the script is open for write"
+        );
+        drop(writer);
+
+        let ok = run_probe(&fake, "esp32", &elf, Duration::from_secs(5)).unwrap();
+        assert_eq!(ok.exit_code, Some(PROBE_EXIT_CODE));
     }
 }
