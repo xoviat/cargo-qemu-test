@@ -3,12 +3,29 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
+/// Footer of `cargo qtest --help` (gh-19): trailing harness arguments are
+/// already forwarded by `split_argv`, but only this text makes them
+/// discoverable — otherwise `--test <NAME>` looks like the only filter.
+const AFTER_HELP: &str = concat!(
+    "Harness arguments after `--` are forwarded to libtest-mimic:\n",
+    "\n",
+    "  cargo qtest --release -- my_test_name\n",
+    "  cargo qtest -- --ignored\n",
+    "  cargo qtest -- --format json\n",
+    "  cargo qtest -- --list\n",
+    "\n",
+    "`--test <NAME>` selects a Cargo integration-test target to build; a\n",
+    "positional test-name filter after `--` selects test cases within the\n",
+    "built artifacts.",
+);
+
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = "cargo-qtest",
     bin_name = "cargo qtest",
     version,
     about = "Run embedded Rust test suites (embedded-test harness) under QEMU on a cross target",
+    after_help = AFTER_HELP,
     disable_help_subcommand = true
 )]
 pub struct Cli {
@@ -57,6 +74,12 @@ pub struct Cli {
     /// Per-test timeout in seconds; QEMU is killed when a test runs longer.
     #[arg(long, default_value_t = 60)]
     pub timeout: u64,
+
+    /// Show the full captured QEMU/semihosting output of passing tests
+    /// (like libtest's --nocapture). Failing tests already show their output
+    /// tail and are never printed twice.
+    #[arg(long, visible_alias = "nocapture")]
+    pub show_output: bool,
 
     /// Download (or re-download) a prebuilt QEMU binary for Xtensa/ESP32
     /// targets by fetching the platform download script (download-qemu.sh on

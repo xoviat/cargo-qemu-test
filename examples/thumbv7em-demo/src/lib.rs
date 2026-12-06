@@ -24,6 +24,9 @@ mod tests {
 
     #[test]
     fn fails_on_bug() {
+        // Leave a diagnostic on the console first: this is the output tail a
+        // failure shows, which `--show-output` must never show a second time.
+        semihosting::println!("about to overflow on purpose");
         assert_eq!(add(i32::MAX, 1), i32::MAX); // overflow wraps -> fails
     }
 

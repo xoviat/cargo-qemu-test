@@ -54,6 +54,7 @@ fn main() -> Result<()> {
         extra_args: args.qemu_args.clone(),
         timeout: Duration::from_secs(args.timeout),
         verbose: args.verbose,
+        show_output: args.show_output,
     };
 
     let mut trials: Vec<libtest_mimic::Trial> = Vec::new();

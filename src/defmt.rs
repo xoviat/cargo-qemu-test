@@ -74,8 +74,12 @@ impl DefmtInfo {
                     pos += advance;
                 }
                 Err(DecodeError::UnexpectedEof) => {
-                    // Frame cut short by a reset/crash: show the rest as text.
-                    flush_garbage(&mut lines, bytes, garbage_start.take(), bytes.len());
+                    // Frame cut short by a reset/crash: show the rest as text
+                    // — including a stream that starts mid-frame, where no
+                    // malformed run marked the region yet (dropping it would
+                    // silently lose captured output, gh-18).
+                    let start = garbage_start.take().unwrap_or(pos);
+                    flush_garbage(&mut lines, bytes, Some(start), bytes.len());
                     break;
                 }
                 Err(DecodeError::Malformed) => {
@@ -138,8 +142,10 @@ fn flush_garbage(lines: &mut Vec<String>, bytes: &[u8], start: Option<usize>, en
     }
 }
 
+/// Test-only builders for a synthetic `.defmt` ELF/table and raw frames;
+/// shared with `qemu.rs`'s `--show-output` decoding tests (gh-18).
 #[cfg(test)]
-mod tests {
+pub(crate) mod fixtures {
     use super::*;
     use object::write::{Object as WriteObject, Symbol as WriteSymbol, SymbolSection};
     use object::{
@@ -156,7 +162,7 @@ mod tests {
     /// round-trip its own frames. The QEMU end-to-end jobs cover decoding
     /// on real firmware ELFs; this exercises [`DefmtInfo::decode_output`]
     /// against a table shaped like the real thing.
-    fn synthetic_elf() -> Vec<u8> {
+    pub(crate) fn synthetic_elf() -> Vec<u8> {
         let mut obj = WriteObject::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
         let section = obj.add_section(Vec::new(), b".defmt".to_vec(), SectionKind::Data);
         // Only bitflags values are ever read back out of section contents;
@@ -197,18 +203,23 @@ mod tests {
     }
 
     /// One raw-encoded frame: `[index u16 LE][timestamp {=u64} raw][args]`.
-    fn frame(index: u16, args: &[u8]) -> Vec<u8> {
+    pub(crate) fn frame(index: u16, args: &[u8]) -> Vec<u8> {
         let mut out = index.to_le_bytes().to_vec();
         out.extend_from_slice(&0u64.to_le_bytes());
         out.extend_from_slice(args);
         out
     }
 
-    fn synthetic_table() -> DefmtInfo {
+    pub(crate) fn synthetic_table() -> DefmtInfo {
         DefmtInfo::from_elf_bytes(&synthetic_elf())
             .expect("synthetic ELF should parse")
             .expect("synthetic ELF carries a .defmt table")
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::{frame, synthetic_table};
 
     #[test]
     fn decodes_frames_and_passes_text_through() {
@@ -252,5 +263,15 @@ mod tests {
         let info = synthetic_table();
         let lines = info.decode_output(b"not defmt at all\n");
         assert_eq!(lines, vec!["not defmt at all".to_string()]);
+    }
+
+    #[test]
+    fn a_stream_starting_mid_frame_is_not_silently_dropped() {
+        let info = synthetic_table();
+        // Bytes that end before the timestamp completes: the UnexpectedEof
+        // path must flush them as text instead of losing them (gh-18 — this
+        // is exactly what a real truncated defmt console stream looks like).
+        let lines = info.decode_output(&[0x00, 0x01, 0x7e, 0x7f, 0x00, 0x00]);
+        assert!(!lines.is_empty(), "captured bytes were dropped: {lines:?}");
     }
 }

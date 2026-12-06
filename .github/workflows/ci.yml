@@ -216,6 +216,43 @@ jobs:
             exit 1
           fi
           grep -q "FAILED" "$RUNNER_TEMP/qtest-demo.log"
+      - name: gh-18: --show-output prints passing output, never duplicates failures
+        working-directory: examples/thumbv7em-demo
+        run: |
+          set +e
+          cargo qtest > "$RUNNER_TEMP/qtest-default.log" 2>&1
+          cargo qtest --show-output > "$RUNNER_TEMP/qtest-show.log" 2>&1
+          set -e
+          cat "$RUNNER_TEMP/qtest-default.log"
+          echo "===== cargo qtest --show-output ====="
+          cat "$RUNNER_TEMP/qtest-show.log"
+          # Default run: output of passing tests stays invisible.
+          if grep -q "qtest show-output canary" "$RUNNER_TEMP/qtest-default.log"; then
+            echo "passing-test output leaked into the default run"
+            exit 1
+          fi
+          # --show-output: the marker appears exactly once, inside its block.
+          grep -q -- "--- qemu output (integration::tests::show_output_marker" "$RUNNER_TEMP/qtest-show.log"
+          test "$(grep -c "qtest show-output canary" "$RUNNER_TEMP/qtest-show.log")" -eq 1
+          # The failing test keeps its tail exactly once and gets no
+          # --show-output block: failure output is never duplicated.
+          grep -q -- "--- qemu output (tail) ---" "$RUNNER_TEMP/qtest-show.log"
+          test "$(grep -c "about to overflow on purpose" "$RUNNER_TEMP/qtest-show.log")" -eq 1
+          if grep -q -- "--- qemu output (thumbv7em_demo::tests::fails_on_bug" "$RUNNER_TEMP/qtest-show.log"; then
+            echo "failing test also got a --show-output block (duplicated output)"
+            exit 1
+          fi
+          # --list and ignored-only runs start no QEMU: no output blocks.
+          cargo qtest -- --list > "$RUNNER_TEMP/qtest-list.log" 2>&1
+          if grep -q "qemu output" "$RUNNER_TEMP/qtest-list.log"; then
+            echo "--list produced QEMU output"
+            exit 1
+          fi
+          cargo qtest --show-output -- --ignored > "$RUNNER_TEMP/qtest-ignored.log" 2>&1
+          if grep -q "qemu output" "$RUNNER_TEMP/qtest-ignored.log"; then
+            echo "an ignored-only run produced QEMU output"
+            exit 1
+          fi
 
   thumbv8m-qemu:
     runs-on: ubuntu-latest

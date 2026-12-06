@@ -7,6 +7,10 @@ publish = false
 [dependencies]
 embedded-test = "0.7.2"
 cortex-m-rt = "0.7.6"
+# Guest-side printing for the `--show-output` demo (gh-18): embedded-test
+# pulls `semihosting` without its `stdio` feature, which gates `println!`.
+# Same crate instance, so the version requirement just adds the feature.
+semihosting = { version = "0.1", features = ["stdio"] }
 
 [lib]
 harness = false
